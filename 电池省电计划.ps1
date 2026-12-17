@@ -45,6 +45,7 @@ $LogPath = Join-Path $LogDir '省电日志.txt'
 $OldLogPath = Join-Path $LogDir '省电日志_旧.txt'
 $StatusPath = Join-Path $LogDir '当前状态.txt'
 $StatePath = Join-Path $PSScriptRoot '运行状态.json'
+$TransactionPath = Join-Path $PSScriptRoot '电源方案事务.json'
 $StopPath = Join-Path $PSScriptRoot '停止省电.request'
 $ToastAppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
 $ToastTag = 'DoubaoBatterySaverStatus'
@@ -247,7 +248,7 @@ function Get-ActiveSchemeGuid {
   $text = (& powercfg /getactivescheme) -join "`n"
   $match = [regex]::Match($text, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
   if (-not $match.Success) { throw "无法读取当前电源方案：$text" }
-  return $match.Value
+  return $match.Value.ToLowerInvariant()
 }
 
 function Test-SchemeExists {
@@ -263,23 +264,73 @@ function Set-ActiveScheme {
   if ($LASTEXITCODE -ne 0) { throw "切换电源方案失败：$Guid" }
 }
 
-function Save-State {
-  param([object]$State)
-  $json = $State | ConvertTo-Json -Depth 4
-  $tempPath = $StatePath + '.tmp.' + [guid]::NewGuid().ToString('N')
+function Set-BalancedScheme {
+  & powercfg /setactive SCHEME_BALANCED | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw '切换默认平衡电源方案失败。' }
+}
+
+function Remove-PowerScheme {
+  param([string]$Guid)
+  if ([string]::IsNullOrWhiteSpace($Guid)) { return }
+  & powercfg /delete $Guid | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "删除电源方案失败：$Guid" }
+}
+
+function Get-SchemeGuidsByName {
+  param([string]$Name)
+  if ([string]::IsNullOrWhiteSpace($Name)) { return @() }
+  $text = (& powercfg /list) -join "`n"
+  $results = New-Object 'System.Collections.Generic.List[string]'
+  foreach ($line in ($text -split "`r?`n")) {
+    $match = [regex]::Match($line, '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*[\(（](.*)[\)）]')
+    if ($match.Success) {
+      $entryName = $match.Groups[2].Value.Trim()
+      if ($entryName -eq $Name) { $results.Add($match.Groups[1].Value.ToLowerInvariant()) }
+    }
+  }
+  return @($results.ToArray())
+}
+
+function Restore-ActiveSchemeAfterSaver {
+  param(
+    [string]$OriginalGuid,
+    [string]$AvoidGuid
+  )
+  if (-not [string]::IsNullOrWhiteSpace($OriginalGuid) -and (Test-SchemeExists -Guid $OriginalGuid)) {
+    Set-ActiveScheme -Guid $OriginalGuid
+    $activeNow = Get-ActiveSchemeGuid
+    if ($activeNow -ne $OriginalGuid) {
+      throw "恢复原电源方案后校验失败：期望 $OriginalGuid，实际 $activeNow"
+    }
+    return 'Original'
+  }
+  Set-BalancedScheme
+  $activeNow = Get-ActiveSchemeGuid
+  if (-not [string]::IsNullOrWhiteSpace($AvoidGuid) -and $activeNow -eq $AvoidGuid) {
+    throw "回退默认平衡电源方案失败：仍在使用待清理方案 $AvoidGuid。"
+  }
+  return 'Balanced'
+}
+
+function Write-AtomicTextFile {
+  param(
+    [string]$Path,
+    [string]$Content
+  )
+  $tempPath = $Path + '.tmp.' + [guid]::NewGuid().ToString('N')
   $backupPath = $tempPath + '.bak'
   try {
-    Set-Content -LiteralPath $tempPath -Value $json -Encoding UTF8
+    Set-Content -LiteralPath $tempPath -Value $Content -Encoding UTF8
     $lastError = $null
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
       try {
-        if (Test-Path -LiteralPath $StatePath) {
+        if (Test-Path -LiteralPath $Path) {
           if (Test-Path -LiteralPath $backupPath) { Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue }
-          [System.IO.File]::Replace($tempPath, $StatePath, $backupPath)
+          [System.IO.File]::Replace($tempPath, $Path, $backupPath)
           Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
         }
         else {
-          [System.IO.File]::Move($tempPath, $StatePath)
+          [System.IO.File]::Move($tempPath, $Path)
         }
         $lastError = $null
         break
@@ -288,7 +339,7 @@ function Save-State {
         $lastError = $_
         Start-Sleep -Milliseconds 40
         if (-not (Test-Path -LiteralPath $tempPath)) {
-          if (Test-Path -LiteralPath $StatePath) { $lastError = $null }
+          if (Test-Path -LiteralPath $Path) { $lastError = $null }
           break
         }
       }
@@ -301,6 +352,19 @@ function Save-State {
   }
 }
 
+function Write-AtomicJsonFile {
+  param(
+    [string]$Path,
+    [object]$Object
+  )
+  Write-AtomicTextFile -Path $Path -Content ($Object | ConvertTo-Json -Depth 6)
+}
+
+function Save-State {
+  param([object]$State)
+  Write-AtomicJsonFile -Path $StatePath -Object $State
+}
+
 function Read-State {
   if (-not (Test-Path -LiteralPath $StatePath)) { return $null }
   try {
@@ -309,6 +373,97 @@ function Read-State {
   catch {
     return $null
   }
+}
+
+function Read-Transaction {
+  if (-not (Test-Path -LiteralPath $TransactionPath)) { return $null }
+  try {
+    $transaction = Get-Content -LiteralPath $TransactionPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -eq $transaction) { throw '内容为空。' }
+    return $transaction
+  }
+  catch {
+    throw "电源方案事务文件损坏，无法安全判断是否需要恢复：$($_.Exception.Message)"
+  }
+}
+
+function Save-Transaction {
+  param([object]$Transaction)
+  if ($null -ne $Transaction.PSObject.Properties['UpdatedAtUtc']) {
+    $Transaction.UpdatedAtUtc = [DateTime]::UtcNow.ToString('o')
+  }
+  Write-AtomicJsonFile -Path $TransactionPath -Object $Transaction
+}
+
+function New-PowerTransaction {
+  param(
+    [string]$OriginalGuid,
+    [string]$SaverGuid = '',
+    [string]$WorkerInstanceId = '',
+    [string]$TransactionId = '',
+    [string]$Stage = 'Preparing'
+  )
+  if ([string]::IsNullOrWhiteSpace($TransactionId)) {
+    $TransactionId = [guid]::NewGuid().ToString('N')
+  }
+  $now = [DateTime]::UtcNow.ToString('o')
+  return [pscustomobject]@{
+    Version = 1
+    TransactionId = $TransactionId
+    Stage = $Stage
+    OriginalSchemeGuid = $OriginalGuid
+    SaverSchemeGuid = $SaverGuid
+    PlanName = $PlanName
+    CreatedAtUtc = $now
+    UpdatedAtUtc = $now
+    WorkerInstanceId = $WorkerInstanceId
+    Attempts = 0
+    LastError = ''
+  }
+}
+
+function Complete-TransactionObject {
+  param(
+    [object]$Transaction,
+    [object]$State = $null
+  )
+  $now = [DateTime]::UtcNow.ToString('o')
+  $defaults = [ordered]@{
+    Version = 1
+    TransactionId = ''
+    Stage = 'Active'
+    OriginalSchemeGuid = ''
+    SaverSchemeGuid = ''
+    PlanName = $PlanName
+    CreatedAtUtc = $now
+    UpdatedAtUtc = $now
+    WorkerInstanceId = ''
+    Attempts = 0
+    LastError = ''
+  }
+  foreach ($key in $defaults.Keys) {
+    if ($null -eq $Transaction.PSObject.Properties[$key]) {
+      $Transaction | Add-Member -NotePropertyName $key -NotePropertyValue $defaults[$key] -Force
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace([string]$Transaction.TransactionId)) {
+    $Transaction.TransactionId = [guid]::NewGuid().ToString('N')
+  }
+  if ($null -ne $State) {
+    if ([string]::IsNullOrWhiteSpace([string]$Transaction.OriginalSchemeGuid) -and $null -ne $State.PSObject.Properties['OriginalSchemeGuid']) {
+      $Transaction.OriginalSchemeGuid = [string]$State.OriginalSchemeGuid
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$Transaction.SaverSchemeGuid) -and $null -ne $State.PSObject.Properties['SaverSchemeGuid']) {
+      $Transaction.SaverSchemeGuid = [string]$State.SaverSchemeGuid
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$Transaction.WorkerInstanceId) -and $null -ne $State.PSObject.Properties['WorkerInstanceId']) {
+      $Transaction.WorkerInstanceId = [string]$State.WorkerInstanceId
+    }
+  }
+  if ([string]::IsNullOrWhiteSpace([string]$Transaction.PlanName)) {
+    $Transaction.PlanName = $PlanName
+  }
+  return $Transaction
 }
 
 function ConvertTo-UtcDateTime {
@@ -463,7 +618,7 @@ function Set-OptionalPowerValue {
   }
 }
 
-function Set-SaverCpu {
+function Set-SaverSettings {
   param(
     [string]$SaverGuid,
     [int]$MaxCpu
@@ -477,21 +632,61 @@ function Set-SaverCpu {
   # 显式GUID可兼容未注册PERFBOOSTMODE/PERFEPP别名的系统。
   Set-OptionalPowerValue -SchemeGuid $SaverGuid -SettingGuid $BoostGuid -Value 0 -Label '关闭睿频'
   Set-OptionalPowerValue -SchemeGuid $SaverGuid -SettingGuid $EppGuid -Value $EppValue -Label 'EPP能效偏好'
+}
+
+function Set-SaverCpu {
+  param(
+    [string]$SaverGuid,
+    [int]$MaxCpu
+  )
+  Set-SaverSettings -SaverGuid $SaverGuid -MaxCpu $MaxCpu
   Set-ActiveScheme -Guid $SaverGuid
 }
 
 function New-SaverScheme {
-  param(
-    [string]$BaseGuid,
-    [int]$MaxCpu
-  )
+  param([string]$BaseGuid)
   $text = (& powercfg /duplicatescheme $BaseGuid) -join "`n"
   $match = [regex]::Match($text, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
   if (-not $match.Success) { throw "创建省电电源方案失败：$text" }
-  $newGuid = $match.Value
-  & powercfg /changename $newGuid $PlanName '可调软上限，按设置、电量与负载动态分配CPU资源' | Out-Null
-  Set-SaverCpu -SaverGuid $newGuid -MaxCpu $MaxCpu
-  return $newGuid
+  return $match.Value.ToLowerInvariant()
+}
+
+function Rename-SaverScheme {
+  param([string]$SaverGuid)
+  & powercfg /changename $SaverGuid $PlanName '可调软上限，按设置、电量与负载动态分配CPU资源' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "命名省电电源方案失败：$SaverGuid" }
+}
+
+function New-PowerSavingSetup {
+  param([string]$WorkerInstanceId)
+  $original = Get-ActiveSchemeGuid
+  $transaction = New-PowerTransaction -OriginalGuid $original -WorkerInstanceId $WorkerInstanceId -Stage 'Preparing'
+  Save-Transaction -Transaction $transaction
+
+  $saverGuid = [string](New-SaverScheme -BaseGuid $original)
+  if ([string]::IsNullOrWhiteSpace($saverGuid)) {
+    throw '创建省电电源方案失败：未返回方案GUID。'
+  }
+  $transaction.SaverSchemeGuid = $saverGuid
+  $transaction.Stage = 'Created'
+  Save-Transaction -Transaction $transaction
+
+  Rename-SaverScheme -SaverGuid $saverGuid
+  Set-SaverSettings -SaverGuid $saverGuid -MaxCpu $InitialMaxCpu
+
+  $transaction.Stage = 'Activating'
+  Save-Transaction -Transaction $transaction
+  Set-ActiveScheme -Guid $saverGuid
+  $activeNow = Get-ActiveSchemeGuid
+  if ($activeNow -ne $saverGuid) {
+    throw "激活省电方案后校验失败：期望 $saverGuid，实际 $activeNow"
+  }
+
+  return [pscustomobject]@{
+    OriginalSchemeGuid = $original
+    SaverSchemeGuid = $saverGuid
+    Transaction = $transaction
+  }
 }
 
 function Write-IdleStatus {
@@ -526,26 +721,132 @@ function Write-RunningStatus {
   }
 }
 
+function Get-SafePropertyValue {
+  param(
+    [object]$Object,
+    [string]$Name,
+    [string]$Default = ''
+  )
+  if ($null -eq $Object) { return $Default }
+  $prop = $Object.PSObject.Properties[$Name]
+  if ($null -eq $prop -or $null -eq $prop.Value) { return $Default }
+  return [string]$prop.Value
+}
+
 function Restore-PowerSaving {
   param([string]$Reason)
+
+  $transaction = Read-Transaction
+  $stateFileExists = Test-Path -LiteralPath $StatePath
   $state = Read-State
-  if ($null -ne $state) {
-    $active = Get-ActiveSchemeGuid
-    if ($active -eq $state.SaverSchemeGuid) {
-      if (Test-SchemeExists -Guid $state.OriginalSchemeGuid) {
-        Set-ActiveScheme -Guid $state.OriginalSchemeGuid
-      }
-      else {
-        & powercfg /setactive SCHEME_BALANCED | Out-Null
-      }
-    }
-    if (Test-SchemeExists -Guid $state.SaverSchemeGuid) {
-      & powercfg /delete $state.SaverSchemeGuid | Out-Null
-    }
-    Remove-Item -LiteralPath $StatePath -Force -ErrorAction SilentlyContinue
+  if ($stateFileExists -and $null -eq $state -and $null -eq $transaction) {
+    throw "运行状态文件损坏且没有电源方案事务记录，无法安全恢复：$StatePath"
   }
-  Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
-  Write-IdleStatus -Reason $Reason
+  if ($null -eq $transaction -and $null -eq $state) {
+    Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
+    try { Write-IdleStatus -Reason $Reason } catch { }
+    return
+  }
+
+  if ($null -eq $transaction) {
+    $originalGuid = Get-SafePropertyValue -Object $state -Name 'OriginalSchemeGuid'
+    $saverGuid = Get-SafePropertyValue -Object $state -Name 'SaverSchemeGuid'
+    if ([string]::IsNullOrWhiteSpace($originalGuid) -and [string]::IsNullOrWhiteSpace($saverGuid)) {
+      throw "运行状态缺少恢复所需的电源方案标识，无法安全恢复：$StatePath"
+    }
+    $transactionId = Get-SafePropertyValue -Object $state -Name 'TransactionId'
+    $workerInstanceId = Get-SafePropertyValue -Object $state -Name 'WorkerInstanceId'
+    $transaction = New-PowerTransaction -OriginalGuid $originalGuid -SaverGuid $saverGuid -WorkerInstanceId $workerInstanceId -TransactionId $transactionId -Stage 'Active'
+  }
+  $transaction = Complete-TransactionObject -Transaction $transaction -State $state
+  if ([string]::IsNullOrWhiteSpace([string]$transaction.OriginalSchemeGuid) -and [string]::IsNullOrWhiteSpace([string]$transaction.SaverSchemeGuid)) {
+    throw "电源方案事务缺少恢复所需的方案标识，无法安全恢复：$TransactionPath"
+  }
+
+  $transaction.Stage = 'Restoring'
+  $transaction.Attempts = [int]$transaction.Attempts + 1
+  $transaction.LastError = ''
+  Save-Transaction -Transaction $transaction
+  # 事务已落盘，先移除运行状态，避免恢复失败或重试期间托盘显示陈旧运行信息。
+  Remove-Item -LiteralPath $StatePath -Force -ErrorAction SilentlyContinue
+
+  try {
+    $originalGuid = [string]$transaction.OriginalSchemeGuid
+    $saverGuid = [string]$transaction.SaverSchemeGuid
+    $planName = [string]$transaction.PlanName
+    if ([string]::IsNullOrWhiteSpace($planName)) { $planName = $PlanName }
+
+    $active = (Get-ActiveSchemeGuid).ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($saverGuid)) {
+      # 极端窗口：创建事务存在但尚未记录省电方案GUID，按固定方案名清理本程序留下的孤立方案。
+      $orphanGuids = New-Object 'System.Collections.Generic.List[string]'
+      foreach ($candidate in @(Get-SchemeGuidsByName -Name $planName)) {
+        $normalized = ([string]$candidate).ToLowerInvariant()
+        if (-not [string]::IsNullOrWhiteSpace($normalized) -and $normalized -ne ([string]$originalGuid).ToLowerInvariant()) {
+          $orphanGuids.Add($normalized)
+        }
+      }
+      if ($orphanGuids.Count -gt 0) {
+        if ($orphanGuids.Contains($active)) {
+          $restoreMode = Restore-ActiveSchemeAfterSaver -OriginalGuid $originalGuid -AvoidGuid $active
+          if ($restoreMode -eq 'Balanced') {
+            try { Write-Log "原电源方案已不存在，已回退到系统平衡方案：$originalGuid" } catch { }
+          }
+          $active = (Get-ActiveSchemeGuid).ToLowerInvariant()
+        }
+        foreach ($orphanGuid in $orphanGuids) {
+          if (Test-SchemeExists -Guid $orphanGuid) {
+            if ((Get-ActiveSchemeGuid).ToLowerInvariant() -eq $orphanGuid) {
+              throw "孤立省电方案仍是活动方案，拒绝删除：$orphanGuid"
+            }
+            Remove-PowerScheme -Guid $orphanGuid
+          }
+          if (Test-SchemeExists -Guid $orphanGuid) {
+            throw "删除孤立省电方案失败：$orphanGuid"
+          }
+        }
+      }
+    }
+    else {
+      if ($active -eq $saverGuid.ToLowerInvariant()) {
+        $restoreMode = Restore-ActiveSchemeAfterSaver -OriginalGuid $originalGuid -AvoidGuid $active
+        if ($restoreMode -eq 'Balanced') {
+          try { Write-Log "原电源方案已不存在，已回退到系统平衡方案：$originalGuid" } catch { }
+        }
+        $active = (Get-ActiveSchemeGuid).ToLowerInvariant()
+        if ($active -eq $saverGuid.ToLowerInvariant()) {
+          throw "恢复后当前仍在使用省电方案：$saverGuid"
+        }
+      }
+      if (Test-SchemeExists -Guid $saverGuid) {
+        if ((Get-ActiveSchemeGuid).ToLowerInvariant() -eq $saverGuid.ToLowerInvariant()) {
+          throw "省电方案仍是活动方案，拒绝删除：$saverGuid"
+        }
+        Remove-PowerScheme -Guid $saverGuid
+        if (Test-SchemeExists -Guid $saverGuid) {
+          throw "删除省电方案失败：$saverGuid"
+        }
+      }
+    }
+
+    Remove-Item -LiteralPath $TransactionPath -Force -ErrorAction Stop
+    Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
+    try { Write-IdleStatus -Reason $Reason } catch { }
+    try { Write-Log "已恢复电源方案（事务 $($transaction.TransactionId)，第 $($transaction.Attempts) 次尝试）：$Reason" } catch { }
+  }
+  catch {
+    $restoreError = $_.Exception.Message
+    try {
+      $transaction.Stage = 'RestorePending'
+      $transaction.LastError = $restoreError
+      Save-Transaction -Transaction $transaction
+    }
+    catch {
+      $restoreError = $restoreError + '；写入待恢复记录也失败：' + $_.Exception.Message
+    }
+    try { Write-Log "恢复电源方案失败：$restoreError" } catch { }
+    throw "恢复电源方案失败：$restoreError。已保留待恢复记录，请稍后执行 -Off 或重新执行 -On 重试。"
+  }
 }
 
 function Invoke-SelfElevation {
@@ -570,7 +871,12 @@ function Enable-PowerSaving {
       Write-Log '检测到上次控制命令异常退出留下的互斥锁，已接管。'
     }
 
+    $stateFileExists = Test-Path -LiteralPath $StatePath
     $state = Read-State
+    $transaction = Read-Transaction
+    if ($stateFileExists -and $null -eq $state -and $null -eq $transaction) {
+      throw "运行状态文件损坏且没有电源方案事务记录，无法安全判断电源方案状态，请检查后重试。"
+    }
     $health = Get-WorkerHealth -State $state
     $workerMutexHeld = Test-NamedMutexHeld -Name $WorkerMutexName
 
@@ -585,8 +891,8 @@ function Enable-PowerSaving {
       throw '检测到已有后台worker正在运行但状态不可用，请先执行 -Off 关闭后再重新开启。'
     }
 
-    if ($null -ne $state) {
-      Restore-PowerSaving -Reason '清理上次异常退出的状态'
+    if ($null -ne $state -or $null -ne $transaction) {
+      Restore-PowerSaving -Reason '清理上次异常退出的事务'
     }
     Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
 
@@ -642,7 +948,12 @@ function Disable-PowerSaving {
       Write-Log '检测到上次控制命令异常退出留下的互斥锁，已接管。'
     }
 
+    $stateFileExists = Test-Path -LiteralPath $StatePath
     $state = Read-State
+    $transaction = Read-Transaction
+    if ($stateFileExists -and $null -eq $state -and $null -eq $transaction) {
+      throw "运行状态文件损坏且没有电源方案事务记录，无法安全判断电源方案状态，请检查后重试。"
+    }
     $health = Get-WorkerHealth -State $state
     $workerMutexHeld = Test-NamedMutexHeld -Name $WorkerMutexName
     $wasRunning = ($health -eq 'RunningHealthy' -or $health -eq 'RunningStale' -or $health -eq 'Legacy') -or ($workerMutexHeld -eq $true)
@@ -661,14 +972,24 @@ function Disable-PowerSaving {
       $currentState = Read-State
       $currentHealth = Get-WorkerHealth -State $currentState
       $currentMutexHeld = Test-NamedMutexHeld -Name $WorkerMutexName
-      if ($currentHealth -eq 'RunningHealthy' -or $currentHealth -eq 'RunningStale' -or $currentHealth -eq 'Legacy') {
-        if ($null -ne $currentState -and (Test-WorkerIdentityMatches -State $currentState)) {
-          Write-Log "后台worker未在等待时间内退出，强制结束已确认身份的进程 PID=$($currentState.WorkerPid)。"
-          Stop-Process -Id ([int]$currentState.WorkerPid) -Force -ErrorAction SilentlyContinue
+      # 恢复流程会先移除运行状态；如果 worker 在恢复中卡住，使用开始-Off时保存的身份信息仍可安全确认进程。
+      $identityState = $currentState
+      if ($null -eq $identityState -and $null -ne $state) { $identityState = $state }
+      $identityMatches = ($null -ne $identityState) -and (Test-WorkerIdentityMatches -State $identityState)
+      $stillRunningByHealth = ($currentHealth -eq 'RunningHealthy' -or $currentHealth -eq 'RunningStale' -or $currentHealth -eq 'Legacy')
+      if ($stillRunningByHealth -or ($currentMutexHeld -eq $true -and $identityMatches)) {
+        if ($identityMatches) {
+          Write-Log "后台worker未在等待时间内退出，强制结束已确认身份的进程 PID=$($identityState.WorkerPid)。"
+          Stop-Process -Id ([int]$identityState.WorkerPid) -Force -ErrorAction SilentlyContinue
           $exitDeadline = (Get-Date).AddSeconds(3)
           while ((Get-Date) -lt $exitDeadline) {
             Start-Sleep -Milliseconds 150
-            if ((Get-WorkerHealth -State $currentState) -eq 'Stopped') { break }
+            if ((Get-WorkerHealth -State $identityState) -eq 'Stopped') { break }
+          }
+          $releaseDeadline = (Get-Date).AddSeconds(3)
+          while ((Get-Date) -lt $releaseDeadline) {
+            if ((Test-NamedMutexHeld -Name $WorkerMutexName) -ne $true) { break }
+            Start-Sleep -Milliseconds 100
           }
         }
       }
@@ -677,12 +998,18 @@ function Disable-PowerSaving {
       }
     }
 
-    if ($null -ne (Read-State)) {
+    if ((Test-NamedMutexHeld -Name $WorkerMutexName) -eq $true) {
+      throw '后台worker仍占用运行锁，无法安全执行电源方案恢复；请稍后重试。'
+    }
+
+    $remainingState = Read-State
+    $remainingTransaction = Read-Transaction
+    if ($null -ne $remainingState -or $null -ne $remainingTransaction) {
       Restore-PowerSaving -Reason '执行-Off关闭'
     }
     else {
       Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
-      Write-IdleStatus -Reason '执行-Off关闭'
+      try { Write-IdleStatus -Reason '执行-Off关闭' } catch { }
     }
 
     Write-Log '已执行-Off，停止动态省电并恢复原电源方案。'
@@ -709,7 +1036,17 @@ function Start-Worker {
       Write-Log '检测到上次后台worker异常退出留下的互斥锁，已接管并继续启动。'
     }
 
+    $existingFileExists = Test-Path -LiteralPath $StatePath
     $existing = Read-State
+    $existingTransaction = Read-Transaction
+    if ($null -ne $existingTransaction) {
+      Write-Log '检测到未完成的电源方案事务，拒绝直接启动worker；请通过 -On 或 -Off 执行恢复。'
+      return
+    }
+    if ($existingFileExists -and $null -eq $existing) {
+      Write-Log '检测到损坏的运行状态文件且没有事务记录，拒绝直接启动worker；请检查后通过 -On 或 -Off 处理。'
+      return
+    }
     $existingHealth = Get-WorkerHealth -State $existing
     if ($existingHealth -eq 'RunningHealthy' -or $existingHealth -eq 'RunningStale' -or $existingHealth -eq 'Legacy') {
       Write-Log '检测到已有后台worker运行，忽略重复启动请求。'
@@ -725,34 +1062,56 @@ function Start-Worker {
       $reading = [pscustomobject]@{ DischargeWatts = 0; RemainingWh = 0; ChargePercent = 100; CpuLoad = 0 }
     }
 
-    $original = Get-ActiveSchemeGuid
-    $saver = New-SaverScheme -BaseGuid $original -MaxCpu $InitialMaxCpu
     $control = Read-ControlSettings
     $cap = [double]$control.MaximumTargetWatts
     $autoAdjust = [bool]$control.AutoAdjust
     $target = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
-    $workerStartUtc = [DateTime]::UtcNow
-    $selfProcess = Get-Process -Id $PID -ErrorAction SilentlyContinue
-    if ($null -ne $selfProcess) {
-      try { $workerStartUtc = $selfProcess.StartTime.ToUniversalTime() } catch { }
+    $workerInstanceId = [guid]::NewGuid().ToString('N')
+
+    try {
+      $setup = New-PowerSavingSetup -WorkerInstanceId $workerInstanceId
+      $original = $setup.OriginalSchemeGuid
+      $saver = $setup.SaverSchemeGuid
+      $transaction = $setup.Transaction
+
+      $workerStartUtc = [DateTime]::UtcNow
+      $selfProcess = Get-Process -Id $PID -ErrorAction SilentlyContinue
+      if ($null -ne $selfProcess) {
+        try { $workerStartUtc = $selfProcess.StartTime.ToUniversalTime() } catch { }
+      }
+      $state = [pscustomobject]@{
+        OriginalSchemeGuid = $original
+        SaverSchemeGuid = $saver
+        CurrentMax = $InitialMaxCpu
+        TargetWatts = $target
+        MaximumTargetWatts = $cap
+        AutoAdjust = $autoAdjust
+        TransactionId = [string]$transaction.TransactionId
+        WorkerInstanceId = $workerInstanceId
+        WorkerPid = $PID
+        WorkerStartTimeUtc = $workerStartUtc.ToString('o')
+        HeartbeatUtc = [DateTime]::UtcNow.ToString('o')
+        StartedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+      }
+      Save-State -State $state
+      $transaction.Stage = 'Active'
+      Save-Transaction -Transaction $transaction
+
+      Initialize-TrayIcon
+      Write-Log "动态省电已生效：关闭睿频，EPP $EppValue，CPU初始上限 $InitialMaxCpu%，软上限$($cap)W，自动调节=$autoAdjust。托盘调节入口已显示。"
+      Show-Notification -Title '动态省电已开启' -Message "睿频已关闭，当前目标约 $($target.ToString('N1'))W，软上限$($cap.ToString('0.#'))W。"
     }
-    $state = [pscustomobject]@{
-      OriginalSchemeGuid = $original
-      SaverSchemeGuid = $saver
-      CurrentMax = $InitialMaxCpu
-      TargetWatts = $target
-      MaximumTargetWatts = $cap
-      AutoAdjust = $autoAdjust
-      WorkerInstanceId = [guid]::NewGuid().ToString('N')
-      WorkerPid = $PID
-      WorkerStartTimeUtc = $workerStartUtc.ToString('o')
-      HeartbeatUtc = [DateTime]::UtcNow.ToString('o')
-      StartedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    catch {
+      $setupError = $_.Exception.Message
+      try { Write-Log "创建动态省电方案失败：$setupError" } catch { }
+      try {
+        Restore-PowerSaving -Reason '创建省电方案失败，已回滚'
+      }
+      catch {
+        try { Write-Log "创建失败后的回滚也失败：$($_.Exception.Message)" } catch { }
+      }
+      throw $setupError
     }
-    Save-State -State $state
-    Initialize-TrayIcon
-  Write-Log "动态省电已生效：关闭睿频，EPP $EppValue，CPU初始上限 $InitialMaxCpu%，软上限$($cap)W，自动调节=$autoAdjust。托盘调节入口已显示。"
-  Show-Notification -Title '动态省电已开启' -Message "睿频已关闭，当前目标约 $($target.ToString('N1'))W，软上限$($cap.ToString('0.#'))W。"
 
   $recent = New-Object 'System.Collections.Generic.List[double]'
   $lastAdjust = Get-Date
@@ -763,8 +1122,13 @@ function Start-Worker {
   try {
     while ($true) {
       if (Test-Path -LiteralPath $StopPath) {
-        Restore-PowerSaving -Reason '收到停止请求'
-        Write-Log '后台worker已响应停止请求并退出。'
+        try {
+          Restore-PowerSaving -Reason '收到停止请求'
+          try { Write-Log '后台worker已响应停止请求并退出。' } catch { }
+        }
+        catch {
+          try { Write-Log "后台worker响应停止请求时恢复失败：$($_.Exception.Message)" } catch { }
+        }
         break
       }
 
@@ -856,8 +1220,14 @@ function Start-Worker {
     }
   }
   catch {
-    Write-Log "后台worker发生错误：$($_.Exception.Message)"
-    Restore-PowerSaving -Reason '后台worker异常，已恢复原方案'
+    $workerError = $_.Exception.Message
+    try { Write-Log "后台worker发生错误：$workerError" } catch { }
+    try {
+      Restore-PowerSaving -Reason '后台worker异常，已恢复原方案'
+    }
+    catch {
+      try { Write-Log "后台worker异常后的恢复失败：$($_.Exception.Message)" } catch { }
+    }
   }
   finally {
     if ($null -ne $script:TrayIcon) {
