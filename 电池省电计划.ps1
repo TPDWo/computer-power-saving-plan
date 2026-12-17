@@ -21,6 +21,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '功耗配置校验.ps1')
 $PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $PlanName = '手动动态省电'
 $BoostGuid = 'be337238-0d82-4146-a960-4f3749d470c7'
@@ -55,25 +56,95 @@ function Initialize-Files {
   }
 }
 
+$script:LastValidControlSettings = $null
+$script:LastSettingsError = ''
+
+function Copy-ControlSettings {
+  param([object]$Settings)
+  return [pscustomobject]@{
+    MaximumTargetWatts = [double]$Settings.MaximumTargetWatts
+    AutoAdjust = [bool]$Settings.AutoAdjust
+  }
+}
+
 function Read-ControlSettings {
-  $settings = [pscustomobject]@{
-    MaximumTargetWatts = 18.0
+  $defaultSettings = [pscustomobject]@{
+    MaximumTargetWatts = [double]$script:WattsDefault
     AutoAdjust = $true
   }
-  if (Test-Path -LiteralPath $SettingsPath) {
-    try {
-      $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-      $watts = 0.0
-      if ([double]::TryParse([string]$saved.MaximumTargetWatts, [ref]$watts) -and $watts -gt 0) {
-        $settings.MaximumTargetWatts = $watts
-      }
-      if ($null -ne $saved.AutoAdjust) { $settings.AutoAdjust = [bool]$saved.AutoAdjust }
-    }
-    catch {
-      Write-Log "功耗设置读取失败，继续使用默认值：$($_.Exception.Message)"
-    }
+  $fallback = $defaultSettings
+  if ($null -ne $script:LastValidControlSettings) {
+    $fallback = Copy-ControlSettings -Settings $script:LastValidControlSettings
   }
-  return $settings
+
+  if (-not (Test-Path -LiteralPath $SettingsPath)) {
+    $missingMessage = '功耗设置文件不存在，继续使用当前有效设置。'
+    if ($script:LastSettingsError -ne $missingMessage) {
+      Write-Log $missingMessage
+      $script:LastSettingsError = $missingMessage
+    }
+    if ($null -ne $script:LastValidControlSettings) {
+      return $fallback
+    }
+    $script:LastValidControlSettings = Copy-ControlSettings -Settings $defaultSettings
+    return $defaultSettings
+  }
+
+  try {
+    $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -eq $saved) { throw '配置文件内容为空。' }
+    $rawWatts = $saved.MaximumTargetWatts
+    if ($null -eq $rawWatts) { throw '缺少瓦数字段。' }
+    $parsed = 0.0
+    $reason = ''
+    $wattsValid = $false
+    if ($rawWatts -is [string]) {
+      $wattsValid = ConvertTo-ValidWatts -Text $rawWatts -Value ([ref]$parsed) -Reason ([ref]$reason)
+    }
+    else {
+      try {
+        $parsed = [double]$rawWatts
+        $wattsValid = Test-ValidWattsValue -Value $parsed -Reason ([ref]$reason)
+      }
+      catch {
+        $wattsValid = $false
+        $reason = Get-WattsFormatHint
+      }
+    }
+    if (-not $wattsValid) { throw ('瓦数无效：' + $reason) }
+
+    $auto = $true
+    if ($null -ne $saved.AutoAdjust) {
+      if ($saved.AutoAdjust -is [bool]) {
+        $auto = [bool]$saved.AutoAdjust
+      }
+      elseif ([string]$saved.AutoAdjust -match '^(?i:true|false)$') {
+        $auto = [bool]::Parse([string]$saved.AutoAdjust)
+      }
+      else {
+        throw '自动调节字段无效。'
+      }
+    }
+
+    $validSettings = [pscustomobject]@{
+      MaximumTargetWatts = [math]::Round($parsed, $script:WattsMaxDecimals, [System.MidpointRounding]::AwayFromZero)
+      AutoAdjust = $auto
+    }
+    $script:LastValidControlSettings = Copy-ControlSettings -Settings $validSettings
+    if (-not [string]::IsNullOrEmpty($script:LastSettingsError)) {
+      Write-Log '功耗设置已恢复有效。'
+      $script:LastSettingsError = ''
+    }
+    return $validSettings
+  }
+  catch {
+    $errorMessage = '功耗设置读取失败，继续使用上次有效设置：' + $_.Exception.Message
+    if ($script:LastSettingsError -ne $errorMessage) {
+      Write-Log $errorMessage
+      $script:LastSettingsError = $errorMessage
+    }
+    return $fallback
+  }
 }
 
 function Open-PowerControlWindow {

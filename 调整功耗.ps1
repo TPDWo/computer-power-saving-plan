@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '功耗配置校验.ps1')
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -30,7 +31,7 @@ $StatePath = Join-Path $PSScriptRoot '运行状态.json'
 $SignalPath = Join-Path $PSScriptRoot '显示功耗窗口.request'
 $ReadyPath = Join-Path $PSScriptRoot '界面主机.ready'
 $TrayIconPath = Join-Path $PSScriptRoot '功耗托盘图标.ico'
-$watts = 18.0
+$watts = $script:WattsDefault
 $autoAdjust = $true
 $isCustom = $false
 
@@ -38,15 +39,50 @@ if (Test-Path -LiteralPath $SettingsPath) {
   try {
     $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $parsed = 0.0
-    if ([double]::TryParse([string]$saved.MaximumTargetWatts, [ref]$parsed) -and $parsed -gt 0) {
-      $watts = $parsed
+    $reason = ''
+    $rawWatts = $saved.MaximumTargetWatts
+    $wattsValid = $false
+    if ($rawWatts -is [string]) {
+      $wattsValid = ConvertTo-ValidWatts -Text $rawWatts -Value ([ref]$parsed) -Reason ([ref]$reason)
     }
-    if ($null -ne $saved.AutoAdjust) { $autoAdjust = [bool]$saved.AutoAdjust }
-    $isCustom = [bool]$saved.IsCustom
+    elseif ($null -ne $rawWatts) {
+      try {
+        $parsed = [double]$rawWatts
+        $wattsValid = Test-ValidWattsValue -Value $parsed -Reason ([ref]$reason)
+      }
+      catch {
+        $wattsValid = $false
+      }
+    }
+    if ($wattsValid) {
+      $watts = [math]::Round($parsed, $script:WattsMaxDecimals, [System.MidpointRounding]::AwayFromZero)
+    }
+    else {
+      $watts = $script:WattsDefault
+      $isCustom = $false
+    }
+    if ($null -ne $saved.AutoAdjust) {
+      if ($saved.AutoAdjust -is [bool]) {
+        $autoAdjust = [bool]$saved.AutoAdjust
+      }
+      elseif ([string]$saved.AutoAdjust -match '^(?i:true|false)$') {
+        $autoAdjust = [bool]::Parse([string]$saved.AutoAdjust)
+      }
+    }
+    if ($wattsValid) {
+      if ($null -ne $saved.IsCustom) {
+        $isCustom = [bool]$saved.IsCustom
+      }
+      else {
+        $isCustom = ($watts -lt 12 -or $watts -gt 24 -or ([math]::Abs($watts - [math]::Floor($watts)) -gt 1e-9) -or (([int][math]::Round($watts) % 2) -ne 0))
+      }
+    }
   }
-  catch { }
+  catch {
+    $watts = $script:WattsDefault
+    $isCustom = $false
+  }
 }
-if ($watts -lt 12 -or $watts -gt 24 -or ((($watts - 12) % 2) -ne 0)) { $isCustom = $true }
 
 $personalize = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue
 $lightTheme = $null -eq $personalize -or $personalize.AppsUseLightTheme -ne 0
@@ -320,12 +356,13 @@ $headerGrid = $window.FindName('HeaderGrid')
 $script:selectedWatts = $watts
 $script:customMode = $isCustom
 
+$customWatts.MaxLength = $script:WattsMaxTextLength
 $wattSlider.Value = [math]::Max(12, [math]::Min(24, $watts))
 $autoToggle.IsChecked = $autoAdjust
-$customWatts.Text = $watts.ToString('0.#')
+$customWatts.Text = Format-Watts $watts
 
 function Update-Display {
-  $capText.Text = $script:selectedWatts.ToString('0.#') + ' W'
+  $capText.Text = (Format-Watts $script:selectedWatts) + ' W'
   $customError.Visibility = 'Collapsed'
 }
 
@@ -463,23 +500,38 @@ $wattSlider.Add_ValueChanged({
   $customPanel.Visibility = 'Collapsed'
   $script:selectedWatts = [double]$wattSlider.Value
   $script:customMode = $false
-  $customWatts.Text = $script:selectedWatts.ToString('0.#')
+  $customWatts.Text = Format-Watts $script:selectedWatts
   Update-Display
 })
 
 function ConvertTo-CustomWatts {
-  param([string]$Text, [ref]$Value)
+  param([string]$Text, [ref]$Value, [ref]$Reason)
   $parsedValue = 0.0
-  if (-not [double]::TryParse($Text, [ref]$parsedValue)) { return $false }
-  if ([double]::IsNaN($parsedValue) -or [double]::IsInfinity($parsedValue) -or $parsedValue -le 0) { return $false }
-  $Value.Value = $parsedValue
-  return $true
+  $reasonText = ''
+  if (ConvertTo-ValidWatts -Text $Text -Value ([ref]$parsedValue) -Reason ([ref]$reasonText)) {
+    $Value.Value = $parsedValue
+    return $true
+  }
+  if ($null -ne $Reason) { $Reason.Value = $reasonText }
+  return $false
+}
+
+function Get-ProposedText {
+  param([string]$Current, [int]$Start, [int]$Length, [string]$Insert)
+  if ($null -eq $Current) { $Current = '' }
+  if ($null -eq $Insert) { $Insert = '' }
+  if ($Start -lt 0) { $Start = 0 }
+  if ($Start -gt $Current.Length) { $Start = $Current.Length }
+  if ($Length -lt 0) { $Length = 0 }
+  if (($Start + $Length) -gt $Current.Length) { $Length = $Current.Length - $Start }
+  return $Current.Substring(0, $Start) + $Insert + $Current.Substring($Start + $Length)
 }
 
 function Confirm-CustomWatts {
   $parsedValue = 0.0
-  if (-not (ConvertTo-CustomWatts -Text $customWatts.Text -Value ([ref]$parsedValue))) {
-    $customError.Text = '请输入有效的瓦数。'
+  $reason = ''
+  if (-not (ConvertTo-CustomWatts -Text $customWatts.Text -Value ([ref]$parsedValue) -Reason ([ref]$reason))) {
+    $customError.Text = if ([string]::IsNullOrWhiteSpace($reason)) { Get-WattsFormatHint } else { $reason }
     $customError.Visibility = 'Visible'
     [void][System.Windows.Input.Keyboard]::Focus($customWatts)
     $customWatts.SelectAll()
@@ -498,8 +550,8 @@ $customButton.Add_Click({
     $customPanel.Visibility = 'Collapsed'
     return
   }
-  $customWatts.Text = $script:selectedWatts.ToString('0.#')
-  $customError.Text = '请输入有效的瓦数。'
+  $customWatts.Text = Format-Watts $script:selectedWatts
+  $customError.Text = Get-WattsFormatHint
   $customError.Visibility = 'Collapsed'
   $customPanel.Visibility = 'Visible'
   $window.Activate()
@@ -518,8 +570,33 @@ $customWatts.Add_TextChanged({
 })
 $customWatts.Add_PreviewTextInput({
   param($sender, $eventArgs)
-  if ($eventArgs.Text -notmatch '^[0-9.]+$') { $eventArgs.Handled = $true }
+  if ($null -eq $eventArgs.Text -or $eventArgs.Text.Length -eq 0) { $eventArgs.Handled = $true; return }
+  $proposed = Get-ProposedText -Current $sender.Text -Start $sender.SelectionStart -Length $sender.SelectionLength -Insert $eventArgs.Text
+  if (-not (Test-WattsTypingText -Text $proposed)) { $eventArgs.Handled = $true }
 })
+$customWatts.AddHandler(
+  [System.Windows.DataObject]::PastingEvent,
+  [System.Windows.DataObjectPastingEventHandler]{
+    param($sender, $eventArgs)
+    try {
+      if (-not $eventArgs.DataObject.GetDataPresent([System.Windows.DataObject]::UnicodeText)) { return }
+      $pastedText = [string]$eventArgs.DataObject.GetData([System.Windows.DataObject]::UnicodeText)
+      $proposed = Get-ProposedText -Current $sender.Text -Start $sender.SelectionStart -Length $sender.SelectionLength -Insert $pastedText
+      $parsedValue = 0.0
+      $reason = ''
+      if (-not (ConvertTo-ValidWatts -Text $proposed -Value ([ref]$parsedValue) -Reason ([ref]$reason))) {
+        $eventArgs.CancelCommand()
+        $customError.Text = if ([string]::IsNullOrWhiteSpace($reason)) { Get-WattsFormatHint } else { $reason }
+        $customError.Visibility = 'Visible'
+      }
+    }
+    catch {
+      $eventArgs.CancelCommand()
+      $customError.Text = Get-WattsFormatHint
+      $customError.Visibility = 'Visible'
+    }
+  }
+)
 $customAccept.Add_Click({ [void](Confirm-CustomWatts) })
 $customWatts.Add_KeyDown({
   param($sender, $eventArgs)
@@ -556,8 +633,13 @@ $window.Add_Deactivated({
 function Save-PowerSettings {
   param([string]$Path = $SettingsPath)
   $value = if ($script:customMode) { $script:selectedWatts } else { [double]$wattSlider.Value }
+  $reason = ''
+  if (-not (Test-ValidWattsValue -Value $value -Reason ([ref]$reason))) {
+    throw ('功耗设置无效：' + $reason)
+  }
+  $normalized = [math]::Round($value, $script:WattsMaxDecimals, [System.MidpointRounding]::AwayFromZero)
   $settings = [pscustomobject]@{
-    MaximumTargetWatts = [math]::Round($value, 2)
+    MaximumTargetWatts = $normalized
     AutoAdjust = [bool]$autoToggle.IsChecked
     IsCustom = $script:customMode
     UpdatedAt = [DateTimeOffset]::Now.ToString('o')
@@ -571,7 +653,13 @@ $saveButton.Add_Click({
     $customError.Visibility = 'Visible'
     return
   }
-  Save-PowerSettings
+  try {
+    Save-PowerSettings
+  }
+  catch {
+    $runtimeText.Text = '保存失败：' + $_.Exception.Message
+    return
+  }
   $saveButton.Content = '已保存'
   $saveButton.IsEnabled = $false
   $cancelButton.IsEnabled = $false
@@ -698,9 +786,80 @@ if ($ValidateOnly) {
   $customWatts.Text = 'abc'
   if (Confirm-CustomWatts) { throw '无效功耗被错误接受。' }
   if ($customError.Visibility -ne 'Visible') { throw '无效功耗未显示错误提示。' }
+
+  $sharedInvalidCases = @('1e2', '1,5', '0.001', '24.999', '12.', '.5', '+5', '-1', '4.9', '100.1', '１２', '', '1 5', '19.55')
+  foreach ($invalidText in $sharedInvalidCases) {
+    $parsedTest = 0.0
+    $reasonTest = ''
+    if (ConvertTo-ValidWatts -Text $invalidText -Value ([ref]$parsedTest) -Reason ([ref]$reasonTest)) {
+      throw "非法输入 [$invalidText] 被统一校验错误接受。"
+    }
+    if ([string]::IsNullOrWhiteSpace($reasonTest)) { throw "非法输入 [$invalidText] 未返回错误原因。" }
+  }
+  $sharedValidCases = @(
+    @{ Text = '5'; Expected = 5.0 },
+    @{ Text = '12'; Expected = 12.0 },
+    @{ Text = '18'; Expected = 18.0 },
+    @{ Text = '19.5'; Expected = 19.5 },
+    @{ Text = '24'; Expected = 24.0 },
+    @{ Text = '100'; Expected = 100.0 },
+    @{ Text = '019.5'; Expected = 19.5 },
+    @{ Text = ' 19.5 '; Expected = 19.5 }
+  )
+  foreach ($validCase in $sharedValidCases) {
+    $parsedTest = 0.0
+    $reasonTest = ''
+    if (-not (ConvertTo-ValidWatts -Text $validCase.Text -Value ([ref]$parsedTest) -Reason ([ref]$reasonTest))) {
+      throw "合法输入 [$($validCase.Text)] 被拒绝：$reasonTest"
+    }
+    if ([math]::Abs($parsedTest - [double]$validCase.Expected) -gt 1e-9) {
+      throw "合法输入 [$($validCase.Text)] 解析结果不正确。"
+    }
+  }
+  if ((Format-Watts 19.5) -ne '19.5' -or (Format-Watts 18) -ne '18') { throw '功耗显示格式不正确。' }
+
+  $typingValidCases = @('', '1', '19', '19.', '19.5', '100', '100.0')
+  foreach ($typingText in $typingValidCases) {
+    if (-not (Test-WattsTypingText -Text $typingText)) { throw "输入过程文本 [$typingText] 被错误拦截。" }
+  }
+  $typingInvalidCases = @('.', '.5', '1e', '1,', '19.55', '1234', '+5')
+  foreach ($typingText in $typingInvalidCases) {
+    if (Test-WattsTypingText -Text $typingText) { throw "输入过程非法文本 [$typingText] 未被拦截。" }
+  }
+
+  $pasteInvalid = Get-ProposedText -Current '18' -Start 0 -Length 2 -Insert '1e2'
+  $parsedTest = 0.0
+  $reasonTest = ''
+  if (ConvertTo-ValidWatts -Text $pasteInvalid -Value ([ref]$parsedTest) -Reason ([ref]$reasonTest)) {
+    throw '粘贴非法文本 1e2 未被拒绝。'
+  }
+  $pasteValid = Get-ProposedText -Current '18' -Start 0 -Length 2 -Insert '19.5'
+  if (-not (ConvertTo-ValidWatts -Text $pasteValid -Value ([ref]$parsedTest) -Reason ([ref]$reasonTest)) -or [math]::Abs($parsedTest - 19.5) -gt 1e-9) {
+    throw '粘贴合法文本 19.5 未通过校验。'
+  }
+
+  $beforeConfirmWatts = $script:selectedWatts
+  foreach ($invalidText in $sharedInvalidCases) {
+    $customPanel.Visibility = 'Visible'
+    $customWatts.Text = $invalidText
+    if (Confirm-CustomWatts) { throw "界面确认错误接受了非法输入 [$invalidText]。" }
+    if ($script:selectedWatts -ne $beforeConfirmWatts) { throw "非法输入 [$invalidText] 修改了待保存值。" }
+    if ($customError.Visibility -ne 'Visible') { throw "非法输入 [$invalidText] 未显示错误提示。" }
+  }
+  $customPanel.Visibility = 'Visible'
+  $customWatts.Text = '019.5'
+  if (-not (Confirm-CustomWatts)) { throw '合法格式 019.5 未通过确认。' }
+  if ([math]::Abs($script:selectedWatts - 19.5) -gt 1e-9 -or $capText.Text -ne '19.5 W') {
+    throw '合法格式 019.5 未正确规范化显示。'
+  }
+  $customPanel.Visibility = 'Visible'
+  $customWatts.Text = '100.1'
+  if (Confirm-CustomWatts) { throw '超出上限的输入 100.1 未被拒绝。' }
+  if ($customError.Text -notmatch '超出范围') { throw '超出范围输入未返回明确提示。' }
+
   $customPanel.Visibility = 'Collapsed'
   $window.Close()
-  Write-Output '验证通过：主菜单85%，输入框宽52，输入时不更新功耗，19.5W确认后可正确保存，无效输入会拦截。'
+  Write-Output '验证通过：主菜单85%，输入框宽52，输入时不更新功耗，19.5W确认后可正确保存，统一瓦数校验会拦截非法、超范围及超小数位输入。'
   exit 0
 }
 if ($TrayHost) {
