@@ -1,0 +1,588 @@
+﻿# 电池省电计划.ps1（可调功耗纯手动版）
+# 仅通过命令开关：-On 启动，-Off 停止并恢复；不检测供电模式来自动启停。
+# -On  ：启动后台worker，关闭睿频，按电量、CPU负载和放电功率动态分配CPU资源。
+# -Off ：停止后台worker，恢复原电源方案并删除专用省电方案。
+# 通知中心提供“调整功耗”按钮；配置文件由右下角调节窗口写入，worker约5秒内读取。
+# 放电功率仅用于反馈调节；没有放电数据时保持当前CPU上限，不会自动退出。
+#
+# 注意：所选瓦数是控制目标（软上限），不是硬件功耗墙。屏幕、独显、外设等使基础功耗超过目标时，
+# 脚本会通知，但不会自动关闭程序或改变屏幕亮度。
+#
+# 执行程序：C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+# 开启参数：-NoProfile -ExecutionPolicy Bypass -File "D:\My\电脑省电计划\电池省电计划.ps1" -On
+# 关闭参数：-NoProfile -ExecutionPolicy Bypass -File "D:\My\电脑省电计划\电池省电计划.ps1" -Off
+
+[CmdletBinding()]
+param(
+  [switch]$On,
+  [switch]$Off,
+  [Parameter(DontShow = $true)]
+  [switch]$Worker
+)
+
+$ErrorActionPreference = 'Stop'
+$PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$PlanName = '手动动态省电'
+$BoostGuid = 'be337238-0d82-4146-a960-4f3749d470c7'
+$EppGuid = '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
+$EppValue = 75
+$InitialMaxCpu = 60
+$MinimumMaxCpu = 20
+$MaximumMaxCpu = 90
+$MaximumTargetWatts = 18.0
+$MinimumTargetWatts = 12.0
+$SettingsPath = Join-Path $PSScriptRoot '功耗设置.json'
+$ToastLogoPath = Join-Path $PSScriptRoot '功耗图标.png'
+$TrayIconPath = Join-Path $PSScriptRoot '功耗托盘图标.ico'
+$UiLauncherPath = Join-Path $PSScriptRoot '打开功耗调节.vbs'
+$UiHostLauncherPath = Join-Path $PSScriptRoot '启动功耗托盘.vbs'
+$SampleSeconds = 5
+$AdjustSeconds = 30
+$LogDir = Join-Path $PSScriptRoot '日志'
+$LogPath = Join-Path $LogDir '省电日志.txt'
+$OldLogPath = Join-Path $LogDir '省电日志_旧.txt'
+$StatusPath = Join-Path $LogDir '当前状态.txt'
+$StatePath = Join-Path $PSScriptRoot '运行状态.json'
+$StopPath = Join-Path $PSScriptRoot '停止省电.request'
+$ToastAppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+$ToastTag = 'DoubaoBatterySaverStatus'
+$ToastUpdateSeconds = 30
+$script:WarnedSettings = @{}
+
+function Initialize-Files {
+  if (-not (Test-Path -LiteralPath $LogDir)) {
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+  }
+}
+
+function Read-ControlSettings {
+  $settings = [pscustomobject]@{
+    MaximumTargetWatts = 18.0
+    AutoAdjust = $true
+  }
+  if (Test-Path -LiteralPath $SettingsPath) {
+    try {
+      $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+      $watts = 0.0
+      if ([double]::TryParse([string]$saved.MaximumTargetWatts, [ref]$watts) -and $watts -gt 0) {
+        $settings.MaximumTargetWatts = $watts
+      }
+      if ($null -ne $saved.AutoAdjust) { $settings.AutoAdjust = [bool]$saved.AutoAdjust }
+    }
+    catch {
+      Write-Log "功耗设置读取失败，继续使用默认值：$($_.Exception.Message)"
+    }
+  }
+  return $settings
+}
+
+function Open-PowerControlWindow {
+  if (-not (Test-Path -LiteralPath $UiLauncherPath)) { return }
+  Start-Process -FilePath "$env:SystemRoot\System32\wscript.exe" -ArgumentList "`"$UiLauncherPath`"" -WindowStyle Hidden | Out-Null
+}
+
+function Wait-WorkerInterval {
+  param([double]$Seconds)
+  Start-Sleep -Seconds $Seconds
+}
+
+function Initialize-TrayIcon {
+  if (-not (Test-Path -LiteralPath $UiHostLauncherPath)) {
+    throw "找不到预加载托盘启动器：$UiHostLauncherPath"
+  }
+  # 调节窗口只读写用户目录下的配置，不需要管理员权限。
+  # worker提权后通过桌面Shell启动，避免托盘界面也继承管理员权限，导致普通快捷方式/输入自动化与其存在权限隔离。
+  try {
+    Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList "`"$UiHostLauncherPath`"" | Out-Null
+  }
+  catch {
+    Write-Log "通过桌面Shell启动托盘失败，使用兼容启动方式：$($_.Exception.Message)"
+    Start-Process -FilePath "$env:SystemRoot\System32\wscript.exe" -ArgumentList "`"$UiHostLauncherPath`"" -WindowStyle Hidden | Out-Null
+  }
+}
+
+function Test-IsAdministrator {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+  return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Write-Log {
+  param([string]$Message)
+  Initialize-Files
+  if ((Test-Path -LiteralPath $LogPath) -and ((Get-Item -LiteralPath $LogPath).Length -gt 2MB)) {
+    Move-Item -LiteralPath $LogPath -Destination $OldLogPath -Force
+  }
+  $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+  Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+}
+
+function Show-Notification {
+  param(
+    [string]$Title,
+    [string]$Message,
+    [switch]$Silent
+  )
+  try {
+    # 系统Toast：短横幅约5秒；同一Tag/Group会被最新状态替换并保留在通知中心。
+    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+    $safeTitle = [Security.SecurityElement]::Escape($Title)
+    $safeMessage = [Security.SecurityElement]::Escape($Message)
+    $logoXml = ''
+    if (Test-Path -LiteralPath $ToastLogoPath) {
+      $logoUri = ([System.Uri]$ToastLogoPath).AbsoluteUri
+      $safeLogoUri = [Security.SecurityElement]::Escape($logoUri)
+      $logoXml = "<image placement=`"appLogoOverride`" src=`"$safeLogoUri`" alt=`"功耗控制`"/>"
+    }
+    $toastXml = "<toast duration=`"short`"><visual><binding template=`"ToastGeneric`">$logoXml<text>$safeTitle</text><text>$safeMessage</text></binding></visual><actions><action content=`"调整功耗`" arguments=`"doubao-battery-saver://adjust`" activationType=`"protocol`"/></actions><audio silent=`"true`"/></toast>"
+    $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+    $xml.LoadXml($toastXml)
+    $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
+    $toast.Tag = $ToastTag
+    $toast.Group = $ToastTag
+    $toast.SuppressPopup = [bool]$Silent
+    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($ToastAppId).Show($toast)
+  }
+  catch {
+    Write-Log "Toast通知失败：$($_.Exception.Message)"
+    # 系统Toast不可用时保留旧气泡作为兜底。
+    try {
+      Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+      Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+      $notify = New-Object System.Windows.Forms.NotifyIcon
+      $notify.Icon = [System.Drawing.SystemIcons]::Information
+      $notify.BalloonTipTitle = $Title
+      $notify.BalloonTipText = $Message
+      $notify.Visible = $true
+      $notify.ShowBalloonTip(5000)
+      Start-Sleep -Milliseconds 800
+      $notify.Dispose()
+    }
+    catch {
+      Write-Log "备用气泡通知也失败：$($_.Exception.Message)"
+    }
+  }
+}
+
+function Get-ActiveSchemeGuid {
+  $text = (& powercfg /getactivescheme) -join "`n"
+  $match = [regex]::Match($text, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+  if (-not $match.Success) { throw "无法读取当前电源方案：$text" }
+  return $match.Value
+}
+
+function Test-SchemeExists {
+  param([string]$Guid)
+  if ([string]::IsNullOrWhiteSpace($Guid)) { return $false }
+  $text = (& powercfg /list) -join "`n"
+  return $text -match [regex]::Escape($Guid)
+}
+
+function Set-ActiveScheme {
+  param([string]$Guid)
+  & powercfg /setactive $Guid | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "切换电源方案失败：$Guid" }
+}
+
+function Save-State {
+  param([object]$State)
+  $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $StatePath -Encoding UTF8
+}
+
+function Read-State {
+  if (-not (Test-Path -LiteralPath $StatePath)) { return $null }
+  try {
+    return Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+  }
+  catch {
+    return $null
+  }
+}
+
+function Test-WorkerRunning {
+  param([object]$State)
+  if ($null -eq $State -or -not $State.WorkerPid) { return $false }
+  $process = Get-Process -Id ([int]$State.WorkerPid) -ErrorAction SilentlyContinue
+  return ($null -ne $process -and $process.ProcessName -match '^powershell')
+}
+
+function Get-BatteryReading {
+  $battery = Get-CimInstance -Namespace 'root/wmi' -ClassName BatteryStatus -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+  if ($null -eq $battery) { return $null }
+  $batteryInfo = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+  $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+  $charge = 100
+  if ($null -ne $batteryInfo -and $null -ne $batteryInfo.EstimatedChargeRemaining) {
+    $charge = [int]$batteryInfo.EstimatedChargeRemaining
+  }
+  $cpuLoad = 0
+  if ($null -ne $cpu -and $null -ne $cpu.LoadPercentage) { $cpuLoad = [int]$cpu.LoadPercentage }
+  return [pscustomobject]@{
+    DischargeWatts = [math]::Round(([double]$battery.DischargeRate / 1000), 1)
+    RemainingWh = [math]::Round(([double]$battery.RemainingCapacity / 1000), 1)
+    ChargePercent = $charge
+    CpuLoad = $cpuLoad
+  }
+}
+
+function Get-DynamicTarget {
+  param(
+    [int]$ChargePercent,
+    [int]$CpuLoad,
+    [double]$Cap = 18.0,
+    [bool]$AutoAdjust = $true
+  )
+  if (-not $AutoAdjust) { return $Cap }
+
+  [double]$target = [math]::Min(16.5, $Cap)
+  if ($ChargePercent -lt 15) {
+    $target = [math]::Min(12.0, $Cap)
+    if ($CpuLoad -ge 70) { $target = [math]::Min(13.0, $Cap) }
+  }
+  elseif ($ChargePercent -lt 30) {
+    $target = [math]::Min(14.0, $Cap)
+    if ($CpuLoad -ge 70) { $target = [math]::Min(15.0, $Cap) }
+    elseif ($CpuLoad -le 20) { $target = [math]::Min(13.0, $Cap) }
+  }
+  elseif ($ChargePercent -lt 60) {
+    $target = [math]::Min(15.5, $Cap)
+    if ($CpuLoad -ge 70) { $target = $Cap }
+    elseif ($CpuLoad -le 20) { $target = [math]::Min(14.5, $Cap) }
+  }
+  else {
+    if ($CpuLoad -ge 70) { $target = $Cap }
+    elseif ($CpuLoad -le 20) { $target = [math]::Min(15.5, $Cap) }
+  }
+  $floor = [math]::Min($MinimumTargetWatts, $Cap)
+  return [math]::Max($floor, [math]::Min($Cap, $target))
+}
+
+function Set-OptionalPowerValue {
+  param(
+    [string]$SchemeGuid,
+    [string]$SettingGuid,
+    [int]$Value,
+    [string]$Label
+  )
+  $failed = $false
+  foreach ($command in @('/setacvalueindex', '/setdcvalueindex')) {
+    & powercfg $command $SchemeGuid SUB_PROCESSOR $SettingGuid $Value 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { $failed = $true }
+  }
+  if ($failed -and -not $script:WarnedSettings.ContainsKey($Label)) {
+    $script:WarnedSettings[$Label] = $true
+    Write-Log "$Label 设置未被系统接受；继续使用处理器最大状态进行功耗控制。"
+  }
+}
+
+function Set-SaverCpu {
+  param(
+    [string]$SaverGuid,
+    [int]$MaxCpu
+  )
+  # 纯手动模式下同时设置AC/DC，确保插电时执行-On也能生效。
+  foreach ($command in @('/setacvalueindex', '/setdcvalueindex')) {
+    & powercfg $command $SaverGuid SUB_PROCESSOR PROCTHROTTLEMAX $MaxCpu | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '设置 CPU 最大状态失败。' }
+    & powercfg $command $SaverGuid SUB_PROCESSOR PROCTHROTTLEMIN 5 | Out-Null
+  }
+  # 显式GUID可兼容未注册PERFBOOSTMODE/PERFEPP别名的系统。
+  Set-OptionalPowerValue -SchemeGuid $SaverGuid -SettingGuid $BoostGuid -Value 0 -Label '关闭睿频'
+  Set-OptionalPowerValue -SchemeGuid $SaverGuid -SettingGuid $EppGuid -Value $EppValue -Label 'EPP能效偏好'
+  Set-ActiveScheme -Guid $SaverGuid
+}
+
+function New-SaverScheme {
+  param(
+    [string]$BaseGuid,
+    [int]$MaxCpu
+  )
+  $text = (& powercfg /duplicatescheme $BaseGuid) -join "`n"
+  $match = [regex]::Match($text, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+  if (-not $match.Success) { throw "创建省电电源方案失败：$text" }
+  $newGuid = $match.Value
+  & powercfg /changename $newGuid $PlanName '可调软上限，按设置、电量与负载动态分配CPU资源' | Out-Null
+  Set-SaverCpu -SaverGuid $newGuid -MaxCpu $MaxCpu
+  return $newGuid
+}
+
+function Write-IdleStatus {
+  param([string]$Reason)
+  Initialize-Files
+  $text = "状态：未运行`r`n原因：$Reason`r`n更新时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+  Set-Content -LiteralPath $StatusPath -Value $text -Encoding UTF8
+}
+
+function Write-RunningStatus {
+  param(
+    [object]$Reading,
+    [double]$AverageWatts,
+    [double]$TargetWatts,
+    [double]$Cap,
+    [bool]$AutoAdjust,
+    [int]$CurrentMax,
+    [switch]$UpdateToast
+  )
+  $estimate = '无法估算'
+  if ($AverageWatts -gt 0.5) {
+    $estimate = '{0:N1} 小时' -f ($Reading.RemainingWh / $AverageWatts)
+  }
+  $modeText = if ($AutoAdjust) { "开启（上限 $($Cap.ToString('0.#')) W）" } else { "关闭（固定目标 $($Cap.ToString('0.#')) W）" }
+  $text = "状态：运行中`r`n控制：仅命令开关（无自动启停）`r`n自动调节：$modeText`r`n当前放电功率：$($Reading.DischargeWatts) W`r`n30秒平均功率：$($AverageWatts.ToString('N1')) W`r`n当前目标：$($TargetWatts.ToString('N1')) W（软上限 $($Cap.ToString('0.#')) W）`r`nCPU最大状态：$CurrentMax%（睿频关闭，EPP $EppValue）`r`nCPU负载：$($Reading.CpuLoad)%`r`n剩余电量：$($Reading.ChargePercent)%（约 $($Reading.RemainingWh) Wh）`r`n按平均功率估算续航：$estimate`r`n更新时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+  Set-Content -LiteralPath $StatusPath -Value $text -Encoding UTF8
+
+  if ($UpdateToast) {
+    $autoText = if ($AutoAdjust) { '自动调节' } else { '固定目标' }
+    $toastMessage = "平均放电 {0:N1}W｜目标 {1:N1}W`n{2}｜上限 {3}W｜CPU {4}%`n剩余 {5}%（约 {6:N1}Wh）｜预计 {7}" -f $AverageWatts, $TargetWatts, $autoText, $Cap.ToString('0.#'), $CurrentMax, $Reading.ChargePercent, $Reading.RemainingWh, $estimate
+    Show-Notification -Title '省电运行中' -Message $toastMessage -Silent
+  }
+}
+
+function Restore-PowerSaving {
+  param([string]$Reason)
+  $state = Read-State
+  if ($null -ne $state) {
+    $active = Get-ActiveSchemeGuid
+    if ($active -eq $state.SaverSchemeGuid) {
+      if (Test-SchemeExists -Guid $state.OriginalSchemeGuid) {
+        Set-ActiveScheme -Guid $state.OriginalSchemeGuid
+      }
+      else {
+        & powercfg /setactive SCHEME_BALANCED | Out-Null
+      }
+    }
+    if (Test-SchemeExists -Guid $state.SaverSchemeGuid) {
+      & powercfg /delete $state.SaverSchemeGuid | Out-Null
+    }
+    Remove-Item -LiteralPath $StatePath -Force -ErrorAction SilentlyContinue
+  }
+  Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
+  Write-IdleStatus -Reason $Reason
+}
+
+function Invoke-SelfElevation {
+  param([string]$Mode)
+  $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -$Mode"
+  Start-Process -FilePath $PowerShellExe -Verb RunAs -Wait -ArgumentList $arguments | Out-Null
+}
+
+function Enable-PowerSaving {
+  Initialize-Files
+  if (-not (Test-IsAdministrator)) {
+    Invoke-SelfElevation -Mode 'On'
+    return
+  }
+
+  $state = Read-State
+  if (Test-WorkerRunning -State $state) {
+    Write-Output '动态省电已经在运行。'
+    return
+  }
+  if ($null -ne $state) {
+    Restore-PowerSaving -Reason '清理上次异常退出的状态'
+  }
+  Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
+
+  $control = Read-ControlSettings
+  $arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Worker"
+  Start-Process -FilePath $PowerShellExe -WindowStyle Hidden -ArgumentList $arguments | Out-Null
+  Write-Log "收到手动-On命令，启动动态省电后台worker（不检测供电模式），上限$($control.MaximumTargetWatts)W，自动调节=$($control.AutoAdjust)。"
+  Write-Output "动态省电已手动启动，软上限$($control.MaximumTargetWatts)W；只有执行-Off才会停止。"
+}
+
+function Disable-PowerSaving {
+  Initialize-Files
+  if (-not (Test-IsAdministrator)) {
+    Invoke-SelfElevation -Mode 'Off'
+    return
+  }
+
+  $state = Read-State
+  $wasRunning = Test-WorkerRunning -State $state
+  if ($wasRunning) {
+    Set-Content -LiteralPath $StopPath -Value 'stop' -Encoding ASCII
+    $attempt = 0
+    while ($attempt -lt 20 -and (Test-WorkerRunning -State $state)) {
+      Start-Sleep -Milliseconds 500
+      $attempt++
+    }
+    if (Test-WorkerRunning -State $state) {
+      Stop-Process -Id ([int]$state.WorkerPid) -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  if ($null -ne (Read-State)) {
+    Restore-PowerSaving -Reason '执行-Off关闭'
+  }
+  else {
+    Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
+    Write-IdleStatus -Reason '执行-Off关闭'
+  }
+
+  Write-Log '已执行-Off，停止动态省电并恢复原电源方案。'
+  if ($wasRunning) {
+    Show-Notification -Title '动态省电已关闭' -Message '已恢复原电源方案。'
+  }
+  Write-Output '动态省电已关闭，已恢复原电源方案。'
+}
+
+function Start-Worker {
+  if (-not (Test-IsAdministrator)) { throw '后台worker需要管理员权限。' }
+  Initialize-Files
+  $reading = Get-BatteryReading
+  if ($null -eq $reading) {
+    $reading = [pscustomobject]@{ DischargeWatts = 0; RemainingWh = 0; ChargePercent = 100; CpuLoad = 0 }
+  }
+
+  $existing = Read-State
+  if (Test-WorkerRunning -State $existing) { return }
+
+  $original = Get-ActiveSchemeGuid
+  $saver = New-SaverScheme -BaseGuid $original -MaxCpu $InitialMaxCpu
+  $control = Read-ControlSettings
+  $cap = [double]$control.MaximumTargetWatts
+  $autoAdjust = [bool]$control.AutoAdjust
+  $target = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
+  $state = [pscustomobject]@{
+    OriginalSchemeGuid = $original
+    SaverSchemeGuid = $saver
+    CurrentMax = $InitialMaxCpu
+    TargetWatts = $target
+    MaximumTargetWatts = $cap
+    AutoAdjust = $autoAdjust
+    WorkerPid = $PID
+    StartedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+  }
+  Save-State -State $state
+  Initialize-TrayIcon
+  Write-Log "动态省电已生效：关闭睿频，EPP $EppValue，CPU初始上限 $InitialMaxCpu%，软上限$($cap)W，自动调节=$autoAdjust。托盘调节入口已显示。"
+  Show-Notification -Title '动态省电已开启' -Message "睿频已关闭，当前目标约 $($target.ToString('N1'))W，软上限$($cap.ToString('0.#'))W。"
+
+  $recent = New-Object 'System.Collections.Generic.List[double]'
+  $lastAdjust = Get-Date
+  $lastStatus = [DateTime]::MinValue
+  $lastToast = [DateTime]::MinValue
+  $warnedCeiling = $false
+
+  try {
+    while ($true) {
+      if (Test-Path -LiteralPath $StopPath) {
+        Restore-PowerSaving -Reason '收到停止请求'
+        Write-Log '后台worker已响应停止请求并退出。'
+        break
+      }
+
+      $reading = Get-BatteryReading
+      if ($null -eq $reading) {
+        Wait-WorkerInterval -Seconds 10
+        continue
+      }
+
+      $control = Read-ControlSettings
+      $newCap = [double]$control.MaximumTargetWatts
+      $newAutoAdjust = [bool]$control.AutoAdjust
+      if ($newCap -ne [double]$state.MaximumTargetWatts -or $newAutoAdjust -ne [bool]$state.AutoAdjust) {
+        $cap = $newCap
+        $autoAdjust = $newAutoAdjust
+        $state.MaximumTargetWatts = $cap
+        $state.AutoAdjust = $autoAdjust
+        $state.TargetWatts = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
+        Save-State -State $state
+        $lastAdjust = (Get-Date).AddSeconds(-$AdjustSeconds)
+        Write-Log "已应用调节窗口设置：软上限$($cap)W，自动调节=$autoAdjust。"
+        Show-Notification -Title '功耗设置已更新' -Message "软上限 $($cap.ToString('0.#'))W｜自动调节 $(if ($autoAdjust) { '已开启' } else { '已关闭' })" -Silent
+      }
+
+      $active = Get-ActiveSchemeGuid
+      if ($active -ne $state.SaverSchemeGuid) {
+        # 手动运行期间若工具箱/Fn+Q切走方案，重新应用省电方案，不修改原恢复方案。
+        Set-SaverCpu -SaverGuid $state.SaverSchemeGuid -MaxCpu ([int]$state.CurrentMax)
+        Write-Log "检测到工具箱或其他程序切换电源方案，已重新应用手动省电方案。"
+      }
+
+      if ($reading.DischargeWatts -gt 0) {
+        $recent.Add([double]$reading.DischargeWatts)
+        if ($recent.Count -gt 6) { $recent.RemoveAt(0) }
+      }
+      else {
+        # 无放电数据时清空旧样本，仅保持当前CPU上限，不自动启停。
+        $recent.Clear()
+      }
+
+      $elapsedAdjust = (Get-Date) - $lastAdjust
+      if ($recent.Count -ge 6 -and $elapsedAdjust.TotalSeconds -ge $AdjustSeconds) {
+        $average = ($recent | Measure-Object -Average).Average
+        $target = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
+        $oldMax = [int]$state.CurrentMax
+        $newMax = $oldMax
+
+        if (($average -gt ($target + 0.5) -or $average -gt $cap) -and $oldMax -gt $MinimumMaxCpu) {
+          $newMax = [math]::Max($MinimumMaxCpu, $oldMax - 5)
+        }
+        elseif ($average -lt ($target - 1.5) -and $reading.CpuLoad -ge 55 -and $oldMax -lt $MaximumMaxCpu) {
+          # 仅在CPU确实繁忙且功耗有余量时增加资源，轻载不盲目提高频率。
+          $newMax = [math]::Min($MaximumMaxCpu, $oldMax + 3)
+        }
+
+        if ($newMax -ne $oldMax) {
+          Set-SaverCpu -SaverGuid $state.SaverSchemeGuid -MaxCpu $newMax
+          $state.CurrentMax = $newMax
+          Write-Log ("电量{0}%，负载{1}%，平均放电{2:N1}W，目标{3:N1}W，CPU上限{4}%→{5}%。" -f $reading.ChargePercent, $reading.CpuLoad, $average, $target, $oldMax, $newMax)
+        }
+        elseif ($average -gt $cap -and $oldMax -le $MinimumMaxCpu -and -not $warnedCeiling) {
+          Write-Log ("CPU已到下限，平均放电仍约{0:N1}W，超过软上限{1}W。未自动关闭程序或调整亮度。" -f $average, $cap)
+          Show-Notification -Title "仍高于$($cap.ToString('0.#'))W控制目标" -Message 'CPU已到下限。请降低屏幕亮度、确认独显关闭，或减少外设和后台负载。'
+          $warnedCeiling = $true
+        }
+        elseif ($average -le $cap) {
+          $warnedCeiling = $false
+        }
+
+        $state.TargetWatts = $target
+        Save-State -State $state
+        $lastAdjust = Get-Date
+      }
+
+      $elapsedStatus = (Get-Date) - $lastStatus
+      if ($elapsedStatus.TotalSeconds -ge 10) {
+        $statusAverage = 0.0
+        if ($recent.Count -gt 0) { $statusAverage = ($recent | Measure-Object -Average).Average }
+        $currentTarget = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
+        $updateToast = ((Get-Date) - $lastToast).TotalSeconds -ge $ToastUpdateSeconds
+        Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts $currentTarget -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax) -UpdateToast:$updateToast
+        if ($updateToast) { $lastToast = Get-Date }
+        $lastStatus = Get-Date
+      }
+      Wait-WorkerInterval -Seconds $SampleSeconds
+    }
+  }
+  catch {
+    Write-Log "后台worker发生错误：$($_.Exception.Message)"
+    Restore-PowerSaving -Reason '后台worker异常，已恢复原方案'
+  }
+  finally {
+    if ($null -ne $script:TrayIcon) {
+      $script:TrayIcon.Visible = $false
+      $script:TrayIcon.Dispose()
+      $script:TrayIcon = $null
+    }
+    Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
+  }
+}
+
+if ($On -and $Off) { throw '-On 和 -Off 不能同时使用。' }
+if ($On) {
+  Enable-PowerSaving
+}
+elseif ($Off) {
+  Disable-PowerSaving
+}
+elseif ($Worker) {
+  Start-Worker
+}
+else {
+  Write-Output '纯手动模式：执行 -On 开启，执行 -Off 关闭；不会根据拔插电自动启停。'
+  Write-Output '点击通知中的“调整功耗”可设置软上限和自动调节；日志位于脚本下的“日志”目录。'
+}
