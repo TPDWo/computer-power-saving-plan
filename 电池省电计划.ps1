@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '功耗配置校验.ps1')
 . (Join-Path $PSScriptRoot '进程互斥锁.ps1')
 $PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-$PlanName = '手动动态省电'
+$PlanName = '动态省电'
 $BoostGuid = 'be337238-0d82-4146-a960-4f3749d470c7'
 $EppGuid = '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
 $EppValue = 75
