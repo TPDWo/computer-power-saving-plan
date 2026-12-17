@@ -22,6 +22,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '功耗配置校验.ps1')
+. (Join-Path $PSScriptRoot '进程互斥锁.ps1')
 $PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $PlanName = '手动动态省电'
 $BoostGuid = 'be337238-0d82-4146-a960-4f3749d470c7'
@@ -48,6 +49,12 @@ $StopPath = Join-Path $PSScriptRoot '停止省电.request'
 $ToastAppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
 $ToastTag = 'DoubaoBatterySaverStatus'
 $ToastUpdateSeconds = 30
+$ControlMutexName = 'Global\DoubaoBatterySaver.Control'
+$WorkerMutexName = 'Global\DoubaoBatterySaver.Worker'
+$ControlMutexTimeoutSeconds = 10
+$WorkerStartupTimeoutSeconds = 15
+$WorkerHeartbeatTimeoutSeconds = 30
+$WorkerStopWaitSeconds = 12
 $script:WarnedSettings = @{}
 
 function Initialize-Files {
@@ -258,7 +265,40 @@ function Set-ActiveScheme {
 
 function Save-State {
   param([object]$State)
-  $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $StatePath -Encoding UTF8
+  $json = $State | ConvertTo-Json -Depth 4
+  $tempPath = $StatePath + '.tmp.' + [guid]::NewGuid().ToString('N')
+  $backupPath = $tempPath + '.bak'
+  try {
+    Set-Content -LiteralPath $tempPath -Value $json -Encoding UTF8
+    $lastError = $null
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+      try {
+        if (Test-Path -LiteralPath $StatePath) {
+          if (Test-Path -LiteralPath $backupPath) { Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue }
+          [System.IO.File]::Replace($tempPath, $StatePath, $backupPath)
+          Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        }
+        else {
+          [System.IO.File]::Move($tempPath, $StatePath)
+        }
+        $lastError = $null
+        break
+      }
+      catch {
+        $lastError = $_
+        Start-Sleep -Milliseconds 40
+        if (-not (Test-Path -LiteralPath $tempPath)) {
+          if (Test-Path -LiteralPath $StatePath) { $lastError = $null }
+          break
+        }
+      }
+    }
+    if ($null -ne $lastError) { throw $lastError }
+  }
+  finally {
+    Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+  }
 }
 
 function Read-State {
@@ -271,11 +311,86 @@ function Read-State {
   }
 }
 
+function ConvertTo-UtcDateTime {
+  param([string]$Text)
+  if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+  $parsed = [DateTime]::MinValue
+  if ([DateTime]::TryParse($Text, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+    return $parsed.ToUniversalTime()
+  }
+  if ([DateTime]::TryParse($Text, [System.Globalization.CultureInfo]::CurrentCulture, [System.Globalization.DateTimeStyles]::AssumeLocal, [ref]$parsed)) {
+    return $parsed.ToUniversalTime()
+  }
+  return $null
+}
+
+function Get-WorkerProcessStartUtc {
+  param([object]$Process)
+  try {
+    return $Process.StartTime.ToUniversalTime()
+  }
+  catch {
+    return $null
+  }
+}
+
+function Get-WorkerHealth {
+  param([object]$State)
+  if ($null -eq $State) { return 'Stopped' }
+  $propNames = @($State.PSObject.Properties | ForEach-Object { $_.Name })
+  if (-not ($propNames -contains 'WorkerPid') -or $null -eq $State.WorkerPid) { return 'Stopped' }
+  $workerPid = 0
+  if (-not [int]::TryParse([string]$State.WorkerPid, [ref]$workerPid) -or $workerPid -le 0) { return 'Stopped' }
+
+  $process = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
+  if ($null -eq $process) { return 'Stopped' }
+  if ($process.ProcessName -notmatch '^powershell') { return 'Stopped' }
+  $actualStart = Get-WorkerProcessStartUtc -Process $process
+  if ($null -eq $actualStart) { return 'Stopped' }
+
+  $identityVerified = $false
+  $isLegacy = $false
+  $hasInstance = ($propNames -contains 'WorkerInstanceId') -and -not [string]::IsNullOrWhiteSpace([string]$State.WorkerInstanceId)
+  $hasStart = ($propNames -contains 'WorkerStartTimeUtc') -and -not [string]::IsNullOrWhiteSpace([string]$State.WorkerStartTimeUtc)
+  if ($hasInstance -or $hasStart) {
+    if (-not ($hasInstance -and $hasStart)) { return 'Stopped' }
+    $recordedStart = ConvertTo-UtcDateTime ([string]$State.WorkerStartTimeUtc)
+    if ($null -eq $recordedStart) { return 'Stopped' }
+    if ([math]::Abs(($actualStart - $recordedStart).TotalSeconds) -gt 2.0) { return 'Stopped' }
+    $identityVerified = $true
+  }
+  else {
+    if ($propNames -contains 'StartedAt') {
+      $legacyStart = ConvertTo-UtcDateTime ([string]$State.StartedAt)
+      if ($null -ne $legacyStart) {
+        # 旧版 StartedAt 是写入状态的时间，通常比进程启动晚几秒；要求进程先于或几乎同时启动，且间隔不超过60秒。
+        $startDelta = ($legacyStart - $actualStart).TotalSeconds
+        if ($startDelta -ge -2.0 -and $startDelta -le 60.0) {
+          $identityVerified = $true
+          $isLegacy = $true
+        }
+      }
+    }
+  }
+  if (-not $identityVerified) { return 'Stopped' }
+  if ($isLegacy -or -not ($propNames -contains 'HeartbeatUtc')) { return 'Legacy' }
+
+  $heartbeat = ConvertTo-UtcDateTime ([string]$State.HeartbeatUtc)
+  if ($null -eq $heartbeat) { return 'RunningStale' }
+  $age = ([DateTime]::UtcNow - $heartbeat).TotalSeconds
+  if ($age -gt $WorkerHeartbeatTimeoutSeconds) { return 'RunningStale' }
+  return 'RunningHealthy'
+}
+
+function Test-WorkerIdentityMatches {
+  param([object]$State)
+  $health = Get-WorkerHealth -State $State
+  return ($health -eq 'RunningHealthy' -or $health -eq 'RunningStale' -or $health -eq 'Legacy')
+}
+
 function Test-WorkerRunning {
   param([object]$State)
-  if ($null -eq $State -or -not $State.WorkerPid) { return $false }
-  $process = Get-Process -Id ([int]$State.WorkerPid) -ErrorAction SilentlyContinue
-  return ($null -ne $process -and $process.ProcessName -match '^powershell')
+  return (Test-WorkerIdentityMatches -State $State)
 }
 
 function Get-BatteryReading {
@@ -446,21 +561,69 @@ function Enable-PowerSaving {
     return
   }
 
-  $state = Read-State
-  if (Test-WorkerRunning -State $state) {
-    Write-Output '动态省电已经在运行。'
-    return
+  $controlLock = Enter-NamedMutex -Name $ControlMutexName -TimeoutSeconds $ControlMutexTimeoutSeconds
+  if ($null -eq $controlLock) {
+    throw '另一个省电控制命令正在执行，请稍后重试。'
   }
-  if ($null -ne $state) {
-    Restore-PowerSaving -Reason '清理上次异常退出的状态'
-  }
-  Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
+  try {
+    if ($controlLock.Abandoned) {
+      Write-Log '检测到上次控制命令异常退出留下的互斥锁，已接管。'
+    }
 
-  $control = Read-ControlSettings
-  $arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Worker"
-  Start-Process -FilePath $PowerShellExe -WindowStyle Hidden -ArgumentList $arguments | Out-Null
-  Write-Log "收到手动-On命令，启动动态省电后台worker（不检测供电模式），上限$($control.MaximumTargetWatts)W，自动调节=$($control.AutoAdjust)。"
-  Write-Output "动态省电已手动启动，软上限$($control.MaximumTargetWatts)W；只有执行-Off才会停止。"
+    $state = Read-State
+    $health = Get-WorkerHealth -State $state
+    $workerMutexHeld = Test-NamedMutexHeld -Name $WorkerMutexName
+
+    if ($health -eq 'RunningHealthy' -or $health -eq 'Legacy') {
+      Write-Output '动态省电已经在运行。'
+      return
+    }
+    if ($health -eq 'RunningStale') {
+      throw '检测到后台worker心跳异常但进程仍在运行，请先执行 -Off 关闭后再重新开启。'
+    }
+    if ($workerMutexHeld -eq $true) {
+      throw '检测到已有后台worker正在运行但状态不可用，请先执行 -Off 关闭后再重新开启。'
+    }
+
+    if ($null -ne $state) {
+      Restore-PowerSaving -Reason '清理上次异常退出的状态'
+    }
+    Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
+
+    $control = Read-ControlSettings
+    $arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Worker"
+    $workerProcess = Start-Process -FilePath $PowerShellExe -WindowStyle Hidden -ArgumentList $arguments -PassThru
+    if ($null -eq $workerProcess) {
+      throw '无法启动后台worker进程。'
+    }
+    Write-Log "收到手动-On命令，启动动态省电后台worker（不检测供电模式），上限$($control.MaximumTargetWatts)W，自动调节=$($control.AutoAdjust)。"
+
+    $deadline = (Get-Date).AddSeconds($WorkerStartupTimeoutSeconds)
+    $started = $false
+    while ((Get-Date) -lt $deadline) {
+      Start-Sleep -Milliseconds 250
+      $workerProcess.Refresh()
+      if ($workerProcess.HasExited) { break }
+      $freshState = Read-State
+      $freshHealth = Get-WorkerHealth -State $freshState
+      if ($freshHealth -eq 'RunningHealthy' -and $null -ne $freshState -and [int]$freshState.WorkerPid -eq [int]$workerProcess.Id) {
+        $started = $true
+        break
+      }
+    }
+
+    if (-not $started) {
+      $workerProcess.Refresh()
+      $reason = if ($workerProcess.HasExited) { '后台worker进程提前退出' } else { '等待后台worker启动握手超时' }
+      Write-Log "手动-On启动失败：$reason。"
+      throw "动态省电启动失败：$reason，请查看日志。"
+    }
+
+    Write-Output "动态省电已手动启动，软上限$($control.MaximumTargetWatts)W；只有执行-Off才会停止。"
+  }
+  finally {
+    Exit-NamedMutex $controlLock
+  }
 }
 
 function Disable-PowerSaving {
@@ -470,64 +633,124 @@ function Disable-PowerSaving {
     return
   }
 
-  $state = Read-State
-  $wasRunning = Test-WorkerRunning -State $state
-  if ($wasRunning) {
-    Set-Content -LiteralPath $StopPath -Value 'stop' -Encoding ASCII
-    $attempt = 0
-    while ($attempt -lt 20 -and (Test-WorkerRunning -State $state)) {
-      Start-Sleep -Milliseconds 500
-      $attempt++
+  $controlLock = Enter-NamedMutex -Name $ControlMutexName -TimeoutSeconds $ControlMutexTimeoutSeconds
+  if ($null -eq $controlLock) {
+    throw '另一个省电控制命令正在执行，请稍后重试。'
+  }
+  try {
+    if ($controlLock.Abandoned) {
+      Write-Log '检测到上次控制命令异常退出留下的互斥锁，已接管。'
     }
-    if (Test-WorkerRunning -State $state) {
-      Stop-Process -Id ([int]$state.WorkerPid) -Force -ErrorAction SilentlyContinue
+
+    $state = Read-State
+    $health = Get-WorkerHealth -State $state
+    $workerMutexHeld = Test-NamedMutexHeld -Name $WorkerMutexName
+    $wasRunning = ($health -eq 'RunningHealthy' -or $health -eq 'RunningStale' -or $health -eq 'Legacy') -or ($workerMutexHeld -eq $true)
+
+    if ($wasRunning) {
+      Set-Content -LiteralPath $StopPath -Value 'stop' -Encoding ASCII
+      $deadline = (Get-Date).AddSeconds($WorkerStopWaitSeconds)
+      while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+        $currentState = Read-State
+        $currentHealth = Get-WorkerHealth -State $currentState
+        $currentMutexHeld = Test-NamedMutexHeld -Name $WorkerMutexName
+        if ($currentHealth -eq 'Stopped' -and $currentMutexHeld -ne $true) { break }
+      }
+
+      $currentState = Read-State
+      $currentHealth = Get-WorkerHealth -State $currentState
+      $currentMutexHeld = Test-NamedMutexHeld -Name $WorkerMutexName
+      if ($currentHealth -eq 'RunningHealthy' -or $currentHealth -eq 'RunningStale' -or $currentHealth -eq 'Legacy') {
+        if ($null -ne $currentState -and (Test-WorkerIdentityMatches -State $currentState)) {
+          Write-Log "后台worker未在等待时间内退出，强制结束已确认身份的进程 PID=$($currentState.WorkerPid)。"
+          Stop-Process -Id ([int]$currentState.WorkerPid) -Force -ErrorAction SilentlyContinue
+          $exitDeadline = (Get-Date).AddSeconds(3)
+          while ((Get-Date) -lt $exitDeadline) {
+            Start-Sleep -Milliseconds 150
+            if ((Get-WorkerHealth -State $currentState) -eq 'Stopped') { break }
+          }
+        }
+      }
+      elseif ($currentMutexHeld -eq $true) {
+        Write-Log '检测到后台worker互斥锁仍被占用，但无法确认进程身份，未强制结束进程。'
+      }
     }
-  }
 
-  if ($null -ne (Read-State)) {
-    Restore-PowerSaving -Reason '执行-Off关闭'
-  }
-  else {
-    Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
-    Write-IdleStatus -Reason '执行-Off关闭'
-  }
+    if ($null -ne (Read-State)) {
+      Restore-PowerSaving -Reason '执行-Off关闭'
+    }
+    else {
+      Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
+      Write-IdleStatus -Reason '执行-Off关闭'
+    }
 
-  Write-Log '已执行-Off，停止动态省电并恢复原电源方案。'
-  if ($wasRunning) {
-    Show-Notification -Title '动态省电已关闭' -Message '已恢复原电源方案。'
+    Write-Log '已执行-Off，停止动态省电并恢复原电源方案。'
+    if ($wasRunning) {
+      Show-Notification -Title '动态省电已关闭' -Message '已恢复原电源方案。'
+    }
+    Write-Output '动态省电已关闭，已恢复原电源方案。'
   }
-  Write-Output '动态省电已关闭，已恢复原电源方案。'
+  finally {
+    Exit-NamedMutex $controlLock
+  }
 }
 
 function Start-Worker {
   if (-not (Test-IsAdministrator)) { throw '后台worker需要管理员权限。' }
   Initialize-Files
-  $reading = Get-BatteryReading
-  if ($null -eq $reading) {
-    $reading = [pscustomobject]@{ DischargeWatts = 0; RemainingWh = 0; ChargePercent = 100; CpuLoad = 0 }
+  $workerLock = Enter-NamedMutex -Name $WorkerMutexName -TimeoutSeconds 0
+  if ($null -eq $workerLock) {
+    Write-Log '已有后台worker运行，忽略重复启动请求。'
+    return
   }
+  try {
+    if ($workerLock.Abandoned) {
+      Write-Log '检测到上次后台worker异常退出留下的互斥锁，已接管并继续启动。'
+    }
 
-  $existing = Read-State
-  if (Test-WorkerRunning -State $existing) { return }
+    $existing = Read-State
+    $existingHealth = Get-WorkerHealth -State $existing
+    if ($existingHealth -eq 'RunningHealthy' -or $existingHealth -eq 'RunningStale' -or $existingHealth -eq 'Legacy') {
+      Write-Log '检测到已有后台worker运行，忽略重复启动请求。'
+      return
+    }
+    if ($null -ne $existing) {
+      Write-Log '检测到残留运行状态但不是有效worker，拒绝直接覆盖状态；请通过 -On 执行清理恢复。'
+      return
+    }
 
-  $original = Get-ActiveSchemeGuid
-  $saver = New-SaverScheme -BaseGuid $original -MaxCpu $InitialMaxCpu
-  $control = Read-ControlSettings
-  $cap = [double]$control.MaximumTargetWatts
-  $autoAdjust = [bool]$control.AutoAdjust
-  $target = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
-  $state = [pscustomobject]@{
-    OriginalSchemeGuid = $original
-    SaverSchemeGuid = $saver
-    CurrentMax = $InitialMaxCpu
-    TargetWatts = $target
-    MaximumTargetWatts = $cap
-    AutoAdjust = $autoAdjust
-    WorkerPid = $PID
-    StartedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-  }
-  Save-State -State $state
-  Initialize-TrayIcon
+    $reading = Get-BatteryReading
+    if ($null -eq $reading) {
+      $reading = [pscustomobject]@{ DischargeWatts = 0; RemainingWh = 0; ChargePercent = 100; CpuLoad = 0 }
+    }
+
+    $original = Get-ActiveSchemeGuid
+    $saver = New-SaverScheme -BaseGuid $original -MaxCpu $InitialMaxCpu
+    $control = Read-ControlSettings
+    $cap = [double]$control.MaximumTargetWatts
+    $autoAdjust = [bool]$control.AutoAdjust
+    $target = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
+    $workerStartUtc = [DateTime]::UtcNow
+    $selfProcess = Get-Process -Id $PID -ErrorAction SilentlyContinue
+    if ($null -ne $selfProcess) {
+      try { $workerStartUtc = $selfProcess.StartTime.ToUniversalTime() } catch { }
+    }
+    $state = [pscustomobject]@{
+      OriginalSchemeGuid = $original
+      SaverSchemeGuid = $saver
+      CurrentMax = $InitialMaxCpu
+      TargetWatts = $target
+      MaximumTargetWatts = $cap
+      AutoAdjust = $autoAdjust
+      WorkerInstanceId = [guid]::NewGuid().ToString('N')
+      WorkerPid = $PID
+      WorkerStartTimeUtc = $workerStartUtc.ToString('o')
+      HeartbeatUtc = [DateTime]::UtcNow.ToString('o')
+      StartedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    }
+    Save-State -State $state
+    Initialize-TrayIcon
   Write-Log "动态省电已生效：关闭睿频，EPP $EppValue，CPU初始上限 $InitialMaxCpu%，软上限$($cap)W，自动调节=$autoAdjust。托盘调节入口已显示。"
   Show-Notification -Title '动态省电已开启' -Message "睿频已关闭，当前目标约 $($target.ToString('N1'))W，软上限$($cap.ToString('0.#'))W。"
 
@@ -544,6 +767,9 @@ function Start-Worker {
         Write-Log '后台worker已响应停止请求并退出。'
         break
       }
+
+      $state.HeartbeatUtc = [DateTime]::UtcNow.ToString('o')
+      Save-State -State $state
 
       $reading = Get-BatteryReading
       if ($null -eq $reading) {
@@ -640,6 +866,10 @@ function Start-Worker {
       $script:TrayIcon = $null
     }
     Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
+  }
+  }
+  finally {
+    Exit-NamedMutex $workerLock
   }
 }
 

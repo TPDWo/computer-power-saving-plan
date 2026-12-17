@@ -6,11 +6,46 @@ param(
   [Parameter(DontShow = $true)]
   [switch]$AnimationSelfTest,
   [Parameter(DontShow = $true)]
-  [switch]$TrayHost
+  [switch]$TrayHost,
+  [Parameter(DontShow = $true)]
+  [switch]$ShowRequest,
+  [Parameter(DontShow = $true)]
+  [switch]$ShowOnStart
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '功耗配置校验.ps1')
+. (Join-Path $PSScriptRoot '进程互斥锁.ps1')
+
+$SettingsPath = Join-Path $PSScriptRoot '功耗设置.json'
+$LogoPath = Join-Path $PSScriptRoot '功耗图标.png'
+$StatePath = Join-Path $PSScriptRoot '运行状态.json'
+$SignalPath = Join-Path $PSScriptRoot '显示功耗窗口.request'
+$ReadyPath = Join-Path $PSScriptRoot '界面主机.ready'
+$TrayIconPath = Join-Path $PSScriptRoot '功耗托盘图标.ico'
+$TrayMutexName = 'Local\DoubaoBatterySaver.TrayHost'
+$UiMutexName = 'Local\DoubaoBatterySaver.UiWindow'
+$watts = $script:WattsDefault
+$autoAdjust = $true
+$isCustom = $false
+
+if ($ShowRequest) {
+  $trayProbe = Enter-NamedMutex -Name $TrayMutexName -TimeoutSeconds 0
+  if ($null -eq $trayProbe) {
+    if (Test-Path -LiteralPath $StatePath) {
+      Set-Content -LiteralPath $SignalPath -Value 'show' -Encoding ASCII
+    }
+    exit 0
+  }
+  Exit-NamedMutex $trayProbe
+  if (Test-Path -LiteralPath $StatePath) {
+    $arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -TrayHost -ShowOnStart"
+    Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -WindowStyle Hidden -ArgumentList $arguments | Out-Null
+    exit 0
+  }
+  # 没有运行状态时继续进入独立窗口，由下方窗口互斥锁防止重复窗口。
+}
+
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -24,16 +59,6 @@ public static class BatteryMenuDpi {
 '@
 [BatteryMenuDpi]::Enable()
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
-
-$SettingsPath = Join-Path $PSScriptRoot '功耗设置.json'
-$LogoPath = Join-Path $PSScriptRoot '功耗图标.png'
-$StatePath = Join-Path $PSScriptRoot '运行状态.json'
-$SignalPath = Join-Path $PSScriptRoot '显示功耗窗口.request'
-$ReadyPath = Join-Path $PSScriptRoot '界面主机.ready'
-$TrayIconPath = Join-Path $PSScriptRoot '功耗托盘图标.ico'
-$watts = $script:WattsDefault
-$autoAdjust = $true
-$isCustom = $false
 
 if (Test-Path -LiteralPath $SettingsPath) {
   try {
@@ -863,6 +888,14 @@ if ($ValidateOnly) {
   exit 0
 }
 if ($TrayHost) {
+  $trayLock = Enter-NamedMutex -Name $TrayMutexName -TimeoutSeconds 0
+  if ($null -eq $trayLock) {
+    if (Test-Path -LiteralPath $StatePath) {
+      Set-Content -LiteralPath $SignalPath -Value 'show' -Encoding ASCII
+    }
+    exit 0
+  }
+  try {
   Add-Type -AssemblyName System.Windows.Forms
   Add-Type -AssemblyName System.Drawing
 
@@ -920,6 +953,9 @@ if ($TrayHost) {
     }
   })
   $script:HostTimer.Start()
+  if ($ShowOnStart) {
+    Show-PreloadedMenu
+  }
   try {
     # 使用WPF Dispatcher消息循环，确保预加载窗口中的TextBox能接收键盘输入。
     # WinForms Application.Run虽然能显示WPF窗口，但此托管方式下键盘输入不会正常进入TextBox。
@@ -932,7 +968,31 @@ if ($TrayHost) {
     Unregister-DisplayHandlers
     Remove-Item -LiteralPath $ReadyPath, $SignalPath -Force -ErrorAction SilentlyContinue
   }
+  }
+  finally {
+    Exit-NamedMutex $trayLock
+  }
   exit 0
 }
 
-[void]$window.ShowDialog()
+$trayProbe = Enter-NamedMutex -Name $TrayMutexName -TimeoutSeconds 0
+if ($null -eq $trayProbe) {
+  if (Test-Path -LiteralPath $StatePath) {
+    Set-Content -LiteralPath $SignalPath -Value 'show' -Encoding ASCII
+    exit 0
+  }
+}
+else {
+  Exit-NamedMutex $trayProbe
+}
+
+$uiLock = Enter-NamedMutex -Name $UiMutexName -TimeoutSeconds 0
+if ($null -eq $uiLock) {
+  exit 0
+}
+try {
+  [void]$window.ShowDialog()
+}
+finally {
+  Exit-NamedMutex $uiLock
+}
