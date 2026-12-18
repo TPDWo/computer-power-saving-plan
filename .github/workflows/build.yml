@@ -1,0 +1,84 @@
+name: build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $v = '${{ inputs.version }}'
+          } else {
+            $v = '${{ github.ref_name }}'.TrimStart('v')
+          }
+          if ($v -notmatch '^\d+\.\d+\.\d+') { throw "invalid version: $v" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'ISCC.exe not found' }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Run automated tests
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\RunAllTests.ps1
+
+      - name: Validate UI script
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File PowerControlUi.ps1 -ValidateOnly
+
+      - name: Build installer and portable package
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build\BuildPackage.ps1 -Version ${{ steps.ver.outputs.version }} -IsccPath "$env:ISCC"
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item build\dist\installer\PowerSavingPlan-Setup-*.exe out\
+          Copy-Item build\dist\portable\PowerSavingPlan-Portable-*.zip out\
+          Copy-Item build\dist\SHA256SUMS.txt out\PowerSavingPlan-${{ steps.ver.outputs.version }}-SHA256SUMS.txt
+          Get-ChildItem out | Format-Table Name,Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PowerSavingPlan-${{ steps.ver.outputs.version }}
+          path: out/*
+          if-no-files-found: error
+
+      # SignPath Foundation signing is submitted from this workflow once the
+      # project application is approved:
+      # - uses: signpath/github-action-submit-signing-request@v1
+      #   with:
+      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      #     organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+      #     project-slug: powersavingplan
+      #     signing-policy-slug: release-signing
+      #     github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      #     wait-for-completion: true
+      #     output-artifact-directory: signed
