@@ -150,7 +150,32 @@ $posPreserveNaN = Get-MenuWindowPosition -WorkArea $area1080 -WindowWidth 329.8 
 Assert-Close $posPreserveNaN.Left 1578.2 'NaN 保留位置未回退右下角'
 Assert-Close $posPreserveNaN.Top 689.7 'NaN 保留位置未回退右下角高度'
 
-# 14. 四边边界校验与非法尺寸
+# 14. 保持下边缘模式：自定义栏展开后收起应恢复到原位置
+$expandedHeight = 450.0
+$posExpanded = Get-MenuWindowPosition -WorkArea $area1080 -WindowWidth $pos1080.Width -WindowHeight $expandedHeight -Mode PreserveBottom -CurrentLeft $pos1080.Left -CurrentBottom ($pos1080.Top + $pos1080.Height)
+Assert-Close $posExpanded.Left $pos1080.Left '展开自定义栏不应移动窗口左边'
+Assert-Close ($posExpanded.Top + $posExpanded.Height) ($pos1080.Top + $pos1080.Height) '展开自定义栏后下边缘应保持不变'
+Assert-True ($posExpanded.Top -lt $pos1080.Top) '展开自定义栏后窗口应向上扩展'
+$posRestored = Get-MenuWindowPosition -WorkArea $area1080 -WindowWidth $pos1080.Width -WindowHeight $pos1080.Height -Mode PreserveBottom -CurrentLeft $posExpanded.Left -CurrentBottom ($posExpanded.Top + $posExpanded.Height)
+Assert-Close $posRestored.Left $pos1080.Left '收起自定义栏后左边未恢复'
+Assert-Close $posRestored.Top $pos1080.Top '收起自定义栏后上边未恢复到原位置'
+Assert-Close ($posRestored.Top + $posRestored.Height) ($pos1080.Top + $pos1080.Height) '收起自定义栏后下边缘未恢复'
+$posInterior = Get-MenuWindowPosition -WorkArea $area1080 -WindowWidth 329.8 -WindowHeight 338.3 -Mode PreserveBottom -CurrentLeft 100 -CurrentBottom 600
+Assert-Close $posInterior.Left 100 '内部位置保持下边缘时左边被移动'
+Assert-Close $posInterior.Top 261.7 '内部位置保持下边缘时上边错误'
+$posInteriorExpanded = Get-MenuWindowPosition -WorkArea $area1080 -WindowWidth 329.8 -WindowHeight 450 -Mode PreserveBottom -CurrentLeft 100 -CurrentBottom 600
+Assert-Close $posInteriorExpanded.Top 150 '内部位置展开时未保持下边缘'
+$posInteriorRestored = Get-MenuWindowPosition -WorkArea $area1080 -WindowWidth 329.8 -WindowHeight 338.3 -Mode PreserveBottom -CurrentLeft 100 -CurrentBottom ($posInteriorExpanded.Top + $posInteriorExpanded.Height)
+Assert-Close $posInteriorRestored.Top 261.7 '内部位置收起后未恢复原上边'
+$posBottomClamp = Get-MenuWindowPosition -WorkArea $area1080 -WindowWidth 329.8 -WindowHeight 338.3 -Mode PreserveBottom -CurrentLeft 5000 -CurrentBottom 5000
+Assert-True (Test-MenuRectWithinWorkArea -WorkArea $area1080 -Left $posBottomClamp.Left -Top $posBottomClamp.Top -Width $posBottomClamp.Width -Height $posBottomClamp.Height) '保持下边缘越界后未夹回四边'
+Assert-Close $posBottomClamp.Left 1578.2 '保持下边缘越界左边夹紧错误'
+Assert-Close $posBottomClamp.Top 689.7 '保持下边缘越界上边夹紧错误'
+$posBottomNaN = Get-MenuWindowPosition -WorkArea $area1080 -WindowWidth 329.8 -WindowHeight 338.3 -Mode PreserveBottom -CurrentLeft ([double]::NaN) -CurrentBottom ([double]::NaN)
+Assert-Close $posBottomNaN.Left 1578.2 'NaN 保持下边缘未回退右下角'
+Assert-Close $posBottomNaN.Top 689.7 'NaN 保持下边缘高度未回退右下角'
+
+# 15. 四边边界校验与非法尺寸
 Assert-True (Test-MenuRectWithinWorkArea -WorkArea $area1080 -Left 12 -Top 12 -Width (1920 - 24) -Height (1040 - 24)) '精确贴边应通过四边校验'
 Assert-True (-not (Test-MenuRectWithinWorkArea -WorkArea $area1080 -Left 11.9 -Top 12 -Width 100 -Height 100)) '超出左边应失败'
 Assert-True (-not (Test-MenuRectWithinWorkArea -WorkArea $area1080 -Left 12 -Top 11.9 -Width 100 -Height 100)) '超出上边应失败'

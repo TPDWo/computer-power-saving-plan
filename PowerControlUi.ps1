@@ -390,7 +390,26 @@ $xaml = @"
         </Canvas>
       </Grid>
 
-      <Border x:Name="AutoCard" Grid.Row="3" Margin="0,12,0,0" Padding="14,11" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
+      <Border x:Name="CustomPanel" Grid.Row="3" Margin="0,10,0,0"
+              Padding="10,9" CornerRadius="7" Background="$windowBrush" BorderBrush="$borderBrush" BorderThickness="1"
+              Visibility="Collapsed">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="52"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <TextBox x:Name="CustomWatts" Grid.Row="0" Grid.Column="0" Width="52" Height="30" Padding="2,0"
+                   VerticalContentAlignment="Center" TextAlignment="Center" Focusable="True" IsTabStop="True"
+                   Background="$inputBrush" Foreground="$textBrush" CaretBrush="$textBrush" BorderBrush="$borderBrush" FontSize="13"/>
+          <TextBlock Grid.Row="0" Grid.Column="1" Margin="6,0,8,0" VerticalAlignment="Center" Text="W" FontSize="12" Foreground="$secondaryBrush"/>
+          <Button x:Name="CustomAccept" Grid.Row="0" Grid.Column="2" Height="30" MinWidth="52" Padding="8,0" FontSize="11"
+                  HorizontalAlignment="Right" VerticalAlignment="Center" Content="确定"/>
+          <TextBlock x:Name="CustomError" Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,6,0,0"
+                     Foreground="#FFD13438" FontSize="10" Visibility="Collapsed" TextWrapping="Wrap" Text="请输入有效的瓦数。"/>
+        </Grid>
+      </Border>
+
+      <Border x:Name="AutoCard" Grid.Row="4" Margin="0,12,0,0" Padding="14,11" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
         <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Grid.Column="0" VerticalAlignment="Center">
@@ -415,7 +434,7 @@ $xaml = @"
         </Grid>
       </Border>
 
-      <Border x:Name="LinkageCard" Grid.Row="4" Margin="0,12,0,0" Padding="14,11" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
+      <Border x:Name="LinkageCard" Grid.Row="5" Margin="0,12,0,0" Padding="14,11" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
         <StackPanel>
           <TextBlock Text="运行模式" FontSize="13" FontWeight="SemiBold"/>
           <TextBlock x:Name="LinkageHint" Margin="0,3,0,0" FontSize="11" Foreground="$secondaryBrush" TextWrapping="Wrap" Text="仅使用 -On / -Off 控制，不读取供电状态；外部切走方案时重新应用。"/>
@@ -425,25 +444,6 @@ $xaml = @"
           </StackPanel>
           <TextBlock x:Name="LinkageModeStatus" Margin="0,6,0,0" FontSize="10" Foreground="$secondaryBrush" TextWrapping="Wrap" Text="当前设置：纯手动（下次开启生效）"/>
         </StackPanel>
-      </Border>
-
-      <Border x:Name="CustomPanel" Grid.Row="5" Margin="0,10,0,0"
-              Padding="10,9" CornerRadius="7" Background="$windowBrush" BorderBrush="$borderBrush" BorderThickness="1"
-              Visibility="Collapsed">
-        <Grid>
-          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="52"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/>
-          </Grid.ColumnDefinitions>
-          <TextBox x:Name="CustomWatts" Grid.Row="0" Grid.Column="0" Width="52" Height="30" Padding="2,0"
-                   VerticalContentAlignment="Center" TextAlignment="Center" Focusable="True" IsTabStop="True"
-                   Background="$inputBrush" Foreground="$textBrush" CaretBrush="$textBrush" BorderBrush="$borderBrush" FontSize="13"/>
-          <TextBlock Grid.Row="0" Grid.Column="1" Margin="6,0,8,0" VerticalAlignment="Center" Text="W" FontSize="12" Foreground="$secondaryBrush"/>
-          <Button x:Name="CustomAccept" Grid.Row="0" Grid.Column="2" Height="30" MinWidth="52" Padding="8,0" FontSize="11"
-                  HorizontalAlignment="Right" VerticalAlignment="Center" Content="确定"/>
-          <TextBlock x:Name="CustomError" Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,6,0,0"
-                     Foreground="#FFD13438" FontSize="10" Visibility="Collapsed" TextWrapping="Wrap" Text="请输入有效的瓦数。"/>
-        </Grid>
       </Border>
       <Grid x:Name="FooterGrid" Grid.Row="6" Margin="0,12,0,0" HorizontalAlignment="Right">
         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -765,6 +765,7 @@ function Reset-ConfigSaveState {
 
 $script:isClosing = $false
 $script:isOpen = $false
+$script:suppressLayoutRefresh = $false
 $script:finalLeft = 0.0
 $script:finalTop = 0.0
 $script:baseMenuWidth = $script:MenuLayoutBaseWidth
@@ -776,6 +777,8 @@ $script:compactLayoutApplied = $false
 $script:currentMonitorInfo = $null
 $script:currentLayoutMetrics = $null
 $script:currentWindowBounds = $null
+$script:customPanelAnchorLeft = $null
+$script:customPanelAnchorBottom = $null
 
 function Set-CompactLayout {
   param([bool]$Enabled)
@@ -920,25 +923,59 @@ function Apply-MenuLayoutMetrics {
 
 function Update-MenuLayout {
   param(
-    [ValidateSet('BottomRight', 'Preserve')][string]$PositionMode = 'Preserve',
+    [ValidateSet('BottomRight', 'Preserve', 'PreserveBottom')][string]$PositionMode = 'Preserve',
     [ValidateSet('Open', 'Current')][string]$MonitorMode = 'Current'
   )
   Initialize-MenuMetrics
   $monitor = Get-MenuMonitorInfo -Mode $MonitorMode
   $metrics = Get-MenuLayoutMetrics -WorkArea $monitor.WorkArea -BaseWidth $script:baseMenuWidth -NormalBaseHeight $script:normalBaseMenuHeight -CompactBaseHeight $script:compactBaseMenuHeight
   $size = Apply-MenuLayoutMetrics -Metrics $metrics
+  $effectiveMode = $PositionMode
   $currentLeft = $null
   $currentTop = $null
-  if ($PositionMode -eq 'Preserve' -and $window.IsVisible) {
-    $candidateLeft = [double]$window.Left
-    $candidateTop = [double]$window.Top
-    if (-not [double]::IsNaN($candidateLeft) -and -not [double]::IsInfinity($candidateLeft) -and -not [double]::IsNaN($candidateTop) -and -not [double]::IsInfinity($candidateTop)) {
-      $currentLeft = $candidateLeft
-      $currentTop = $candidateTop
+  $currentBottom = $null
+  if ($window.IsVisible) {
+    if ($effectiveMode -eq 'PreserveBottom') {
+      if ($null -ne $script:customPanelAnchorLeft -and $null -ne $script:customPanelAnchorBottom) {
+        $candidateLeft = [double]$script:customPanelAnchorLeft
+        $candidateBottom = [double]$script:customPanelAnchorBottom
+        if (-not [double]::IsNaN($candidateLeft) -and -not [double]::IsInfinity($candidateLeft) -and -not [double]::IsNaN($candidateBottom) -and -not [double]::IsInfinity($candidateBottom)) {
+          $currentLeft = $candidateLeft
+          $currentBottom = $candidateBottom
+        }
+        else {
+          $effectiveMode = 'Preserve'
+        }
+      }
+      else {
+        $effectiveMode = 'Preserve'
+      }
+    }
+    if ($effectiveMode -eq 'Preserve') {
+      $candidateLeft = [double]$window.Left
+      $candidateTop = [double]$window.Top
+      if (-not [double]::IsNaN($candidateLeft) -and -not [double]::IsInfinity($candidateLeft) -and -not [double]::IsNaN($candidateTop) -and -not [double]::IsInfinity($candidateTop)) {
+        $currentLeft = $candidateLeft
+        $currentTop = $candidateTop
+      }
+      else {
+        $effectiveMode = 'BottomRight'
+      }
     }
   }
-  if ($null -eq $currentLeft -or $null -eq $currentTop) { $PositionMode = 'BottomRight' }
-  $position = Get-MenuWindowPosition -WorkArea $monitor.WorkArea -WindowWidth ([double]$size.Width) -WindowHeight ([double]$size.Height) -EdgeMargin $script:MenuLayoutEdgeMargin -Mode $PositionMode -CurrentLeft $currentLeft -CurrentTop $currentTop
+  else {
+    $effectiveMode = 'BottomRight'
+  }
+  if ($PositionMode -eq 'PreserveBottom') {
+    $script:customPanelAnchorLeft = $null
+    $script:customPanelAnchorBottom = $null
+  }
+  if ($effectiveMode -eq 'BottomRight') {
+    $currentLeft = $null
+    $currentTop = $null
+    $currentBottom = $null
+  }
+  $position = Get-MenuWindowPosition -WorkArea $monitor.WorkArea -WindowWidth ([double]$size.Width) -WindowHeight ([double]$size.Height) -EdgeMargin $script:MenuLayoutEdgeMargin -Mode $effectiveMode -CurrentLeft $currentLeft -CurrentTop $currentTop -CurrentBottom $currentBottom
   $script:finalLeft = [double]$position.Left
   $script:finalTop = [double]$position.Top
   $script:currentMonitorInfo = $monitor
@@ -948,7 +985,7 @@ function Update-MenuLayout {
 
 function Refresh-MenuLayout {
   param(
-    [ValidateSet('BottomRight', 'Preserve')][string]$PositionMode = 'Preserve',
+    [ValidateSet('BottomRight', 'Preserve', 'PreserveBottom')][string]$PositionMode = 'Preserve',
     [ValidateSet('Open', 'Current')][string]$MonitorMode = 'Current'
   )
   if ($script:isClosing) { return }
@@ -963,7 +1000,16 @@ function Refresh-MenuLayout {
 }
 
 function Request-MenuLayoutRefresh {
-  if ($script:isClosing -or -not $window.IsVisible -or -not $script:isOpen) { return }
+  param(
+    [ValidateSet('Preserve', 'PreserveBottom')][string]$PositionMode = 'Preserve'
+  )
+  if ($script:suppressLayoutRefresh -or $script:isClosing -or -not $window.IsVisible -or -not $script:isOpen) { return }
+  if ($PositionMode -eq 'PreserveBottom') {
+    $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Render, [System.Action]{
+      Refresh-MenuLayout -PositionMode 'PreserveBottom' -MonitorMode 'Current'
+    }) | Out-Null
+    return
+  }
   $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Render, [System.Action]{
     Refresh-MenuLayout
   }) | Out-Null
@@ -1053,7 +1099,7 @@ $modeToolboxRadio.Add_Checked({
 $wattSlider.Add_ValueChanged({
   if ($script:LoadingSettings) { return }
   # 移动滑块会放弃尚未确认的自定义输入。
-  $customPanel.Visibility = 'Collapsed'
+  [void](Set-CustomPanelExpanded -Expanded $false)
   Request-MenuLayoutRefresh
   $script:selectedWatts = [double]$wattSlider.Value
   $script:customMode = $false
@@ -1084,6 +1130,37 @@ function Get-ProposedText {
   return $Current.Substring(0, $Start) + $Insert + $Current.Substring($Start + $Length)
 }
 
+function Set-CustomPanelExpanded {
+  param([bool]$Expanded)
+  $isVisible = ($customPanel.Visibility -eq 'Visible')
+  if ($isVisible -eq $Expanded) { return $false }
+  if ($window.IsVisible -and $null -ne $script:currentWindowBounds) {
+    $anchor = $script:currentWindowBounds
+    $script:customPanelAnchorLeft = [double]$anchor.Left
+    $script:customPanelAnchorBottom = [double]$anchor.Top + [double]$anchor.Height
+  }
+  else {
+    $script:customPanelAnchorLeft = $null
+    $script:customPanelAnchorBottom = $null
+  }
+  $script:suppressLayoutRefresh = $true
+  try {
+    if ($Expanded) {
+      $customPanel.Visibility = 'Visible'
+    }
+    else {
+      $customPanel.Visibility = 'Collapsed'
+    }
+    if ($window.IsVisible -and -not $script:isClosing) {
+      Refresh-MenuLayout -PositionMode 'PreserveBottom' -MonitorMode 'Current'
+    }
+  }
+  finally {
+    $script:suppressLayoutRefresh = $false
+  }
+  return $true
+}
+
 function Confirm-CustomWatts {
   $parsedValue = 0.0
   $reason = ''
@@ -1097,8 +1174,7 @@ function Confirm-CustomWatts {
   }
   $script:selectedWatts = $parsedValue
   $script:customMode = $true
-  $customPanel.Visibility = 'Collapsed'
-  Request-MenuLayoutRefresh
+  [void](Set-CustomPanelExpanded -Expanded $false)
   $window.Activate()
   Update-Display
   return $true
@@ -1106,22 +1182,22 @@ function Confirm-CustomWatts {
 
 $customButton.Add_Click({
   if ($customPanel.Visibility -eq 'Visible') {
-    $customPanel.Visibility = 'Collapsed'
-    Request-MenuLayoutRefresh
+    [void](Set-CustomPanelExpanded -Expanded $false)
     return
   }
   $customWatts.Text = Format-Watts $script:selectedWatts
   $customError.Text = Get-WattsFormatHint
   $customError.Visibility = 'Collapsed'
-  $customPanel.Visibility = 'Visible'
-  Request-MenuLayoutRefresh
+  [void](Set-CustomPanelExpanded -Expanded $true)
   $window.Activate()
   $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Input, [System.Action]{
     if ($customPanel.Visibility -eq 'Visible') {
       [void]$customWatts.Focus()
       [void][System.Windows.Input.Keyboard]::Focus($customWatts)
       $customWatts.SelectAll()
-      try { $customPanel.BringIntoView() } catch { }
+      try {
+        if ($menuScroll.ScrollableHeight -gt 0) { $customPanel.BringIntoView() }
+      } catch { }
     }
   }) | Out-Null
 })
@@ -1172,15 +1248,14 @@ $customWatts.Add_KeyDown({
     $eventArgs.Handled = $true
   }
   elseif ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
-    $customPanel.Visibility = 'Collapsed'
-    Request-MenuLayoutRefresh
+    [void](Set-CustomPanelExpanded -Expanded $false)
     $eventArgs.Handled = $true
   }
 })
 $cancelButton.Add_Click({ Close-PowerMenu })
 $closeButton.Add_Click({ Close-PowerMenu })
 $headerGrid.Add_MouseLeftButtonDown({
-  $customPanel.Visibility = 'Collapsed'
+  if ($customPanel.Visibility -eq 'Visible') { [void](Set-CustomPanelExpanded -Expanded $false) }
   if ($_.LeftButton -eq [System.Windows.Input.MouseButtonState]::Pressed) {
     $window.DragMove()
     if ($window.IsVisible -and -not $script:isClosing) {
@@ -1195,8 +1270,7 @@ $window.Add_KeyDown({
   param($sender, $eventArgs)
   if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
     if ($customPanel.Visibility -eq 'Visible') {
-      $customPanel.Visibility = 'Collapsed'
-      Request-MenuLayoutRefresh
+      [void](Set-CustomPanelExpanded -Expanded $false)
       $eventArgs.Handled = $true
     }
     else {
@@ -1208,7 +1282,11 @@ $window.Add_Deactivated({
   if ($script:isOpen -and -not $script:isClosing) { Close-PowerMenu }
 })
 function Save-PowerSettings {
-  param([string]$Path = $SettingsPath)
+  param(
+    [string]$Path = $SettingsPath,
+    [string]$LinkagePath = '',
+    [string]$LinkageMode = 'Manual'
+  )
   $value = if ($script:customMode) { $script:selectedWatts } else { [double]$wattSlider.Value }
   $reason = ''
   if (-not (Test-ValidWattsValue -Value $value -Reason ([ref]$reason))) {
@@ -1219,7 +1297,12 @@ function Save-PowerSettings {
   if ([string]::Equals($Path, $SettingsPath, [System.StringComparison]::OrdinalIgnoreCase)) {
     Ensure-PowerSavingPlanParentDirectory -FilePath $LinkageSettingsPath -Label '配置目录'
   }
-  return (Save-PowerSettingsFile -Path $Path -MaximumTargetWatts $normalized -AutoAdjust ([bool]$autoToggle.IsChecked) -IsCustom ([bool]$script:customMode))
+  # 单独指定临时功耗路径时保持纯功耗保存，避免自检触碰正式联动配置。
+  if ([string]::IsNullOrWhiteSpace($LinkagePath)) {
+    return (Save-PowerSettingsFile -Path $Path -MaximumTargetWatts $normalized -AutoAdjust ([bool]$autoToggle.IsChecked) -IsCustom ([bool]$script:customMode))
+  }
+  $result = Save-UserPreferenceSettings -PowerPath $Path -MaximumTargetWatts $normalized -AutoAdjust ([bool]$autoToggle.IsChecked) -IsCustom ([bool]$script:customMode) -LinkagePath $LinkagePath -LinkageMode $LinkageMode
+  return $result.Power
 }
 
 $saveButton.Add_Click({
@@ -1230,8 +1313,7 @@ $saveButton.Add_Click({
     return
   }
   try {
-    $null = Save-PowerSettings
-    $null = Save-LinkageSettingsFile -Path $LinkageSettingsPath -Mode $script:selectedLinkageMode
+    $null = Save-PowerSettings -Path $SettingsPath -LinkagePath $LinkageSettingsPath -LinkageMode $script:selectedLinkageMode
     $script:savedLinkageMode = $script:selectedLinkageMode
     $script:LinkageLoadErrorMessage = ''
   }
@@ -1410,8 +1492,8 @@ if ($ValidateOnly) {
       $menuScroll.HorizontalScrollBarVisibility -ne [System.Windows.Controls.ScrollBarVisibility]::Auto) {
     throw '滚动容器未设置为按需显示滚动条。'
   }
-  if ([System.Windows.Controls.Grid]::GetRow($linkageCard) -ne 4 -or [System.Windows.Controls.Grid]::GetRow($customPanel) -ne 5 -or $customPanel.Margin.Top -lt 0 -or $customPanel.Margin.Left -lt 0) {
-    throw '运行模式卡片或自定义功耗面板的行布局不正确。'
+  if ([System.Windows.Controls.Grid]::GetRow($customPanel) -ne 3 -or [System.Windows.Controls.Grid]::GetRow($autoCard) -ne 4 -or [System.Windows.Controls.Grid]::GetRow($linkageCard) -ne 5 -or $customPanel.Margin.Top -lt 0 -or $customPanel.Margin.Left -lt 0) {
+    throw '自定义功耗面板应位于自动调节卡片上方，运行模式卡片或面板边距不正确。'
   }
   if ($null -eq $modeManualRadio -or $null -eq $modeToolboxRadio -or $null -eq $linkageHint -or $null -eq $linkageModeStatus) {
     throw '运行模式卡片控件未正确加载。'
@@ -1438,6 +1520,14 @@ if ($ValidateOnly) {
   if ([math]::Abs(($preservePosition.Left + $preservePosition.Width) - ($scenario1080.Dip.Right - $script:MenuLayoutEdgeMargin)) -gt 0.01 -or
       [math]::Abs($preservePosition.Top - ($scenario1080.Dip.Top + $script:MenuLayoutEdgeMargin)) -gt 0.01) {
     throw '保留位置模式夹紧结果不正确。'
+  }
+  $bottomBase = Get-MenuWindowPosition -WorkArea $scenario1080.Dip -WindowWidth $scenario1080.Metrics.WindowWidth -WindowHeight $scenario1080.Metrics.WindowHeight -EdgeMargin $script:MenuLayoutEdgeMargin -Mode BottomRight
+  $bottomExpanded = Get-MenuWindowPosition -WorkArea $scenario1080.Dip -WindowWidth $scenario1080.Metrics.WindowWidth -WindowHeight ($scenario1080.Metrics.WindowHeight + 80) -EdgeMargin $script:MenuLayoutEdgeMargin -Mode PreserveBottom -CurrentLeft $bottomBase.Left -CurrentBottom ($bottomBase.Top + $bottomBase.Height)
+  $bottomRestored = Get-MenuWindowPosition -WorkArea $scenario1080.Dip -WindowWidth $scenario1080.Metrics.WindowWidth -WindowHeight $scenario1080.Metrics.WindowHeight -EdgeMargin $script:MenuLayoutEdgeMargin -Mode PreserveBottom -CurrentLeft $bottomExpanded.Left -CurrentBottom ($bottomExpanded.Top + $bottomExpanded.Height)
+  if ([math]::Abs($bottomExpanded.Top + $bottomExpanded.Height - ($bottomBase.Top + $bottomBase.Height)) -gt 0.01 -or
+      [math]::Abs($bottomRestored.Top - $bottomBase.Top) -gt 0.01 -or
+      [math]::Abs($bottomRestored.Left - $bottomBase.Left) -gt 0.01) {
+    throw '自定义栏展开后收起未恢复原位置。'
   }
 
   $null = Apply-MenuLayoutMetrics -Metrics $tiny.Metrics
@@ -1513,6 +1603,8 @@ if ($ValidateOnly) {
   if (-not (Confirm-CustomWatts)) { throw '有效自定义功耗19.5W未通过。' }
   if ($script:selectedWatts -ne 19.5 -or -not $script:customMode) { throw '自定义功耗未进入保存状态。' }
   $testSettingsPath = Join-Path $env:TEMP ('功耗设置自测_' + [guid]::NewGuid().ToString('N') + '.json')
+  $formalLinkageExisted = [System.IO.File]::Exists($LinkageSettingsPath)
+  $formalLinkageBytes = if ($formalLinkageExisted) { [System.IO.File]::ReadAllBytes($LinkageSettingsPath) } else { $null }
   try {
     $autoToggle.IsChecked = $false
     $null = Save-PowerSettings -Path $testSettingsPath
@@ -1522,6 +1614,14 @@ if ($ValidateOnly) {
     }
     if ([int]$testSaved.SchemaVersion -ne 2 -or [int]$testSaved.Revision -ne 1) {
       throw '配置未写入正确的架构版本或修订号。'
+    }
+    $formalLinkageExistsAfter = [System.IO.File]::Exists($LinkageSettingsPath)
+    if ($formalLinkageExistsAfter -ne $formalLinkageExisted) { throw '临时功耗自测改变了正式联动配置是否存在。' }
+    if ($formalLinkageExisted) {
+      $formalLinkageBytesAfter = [System.IO.File]::ReadAllBytes($LinkageSettingsPath)
+      if ([Convert]::ToBase64String($formalLinkageBytesAfter) -ne [Convert]::ToBase64String($formalLinkageBytes)) {
+        throw '临时功耗自测修改了正式联动配置。'
+      }
     }
   }
   finally {
@@ -1682,6 +1782,7 @@ if ($TrayHost) {
     if (-not $stateExists -and $null -ne $script:StateMissingSince -and ((Get-Date) - $script:StateMissingSince).TotalSeconds -ge $script:NotificationDrainSeconds) {
       $script:HostTimer.Stop()
       $script:isClosing = $true
+      try { [void](Complete-NotificationQueue -TrayIcon $script:HostTray -QueueDir $NotificationQueueDir -LogPath $LogPath) } catch { }
       $script:HostTray.Visible = $false
       Remove-Item -LiteralPath $ReadyPath, $SignalPath -Force -ErrorAction SilentlyContinue
       $window.Close()

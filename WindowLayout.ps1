@@ -107,9 +107,10 @@ function Get-MenuWindowPosition {
     [double]$WindowWidth,
     [double]$WindowHeight,
     [double]$EdgeMargin = $script:MenuLayoutEdgeMargin,
-    [ValidateSet('BottomRight', 'Preserve')][string]$Mode = 'BottomRight',
+    [ValidateSet('BottomRight', 'Preserve', 'PreserveBottom')][string]$Mode = 'BottomRight',
     $CurrentLeft = $null,
-    $CurrentTop = $null
+    $CurrentTop = $null,
+    $CurrentBottom = $null
   )
   if ([double]::IsNaN($WindowWidth) -or [double]::IsNaN($WindowHeight) -or $WindowWidth -le 0 -or $WindowHeight -le 0) {
     throw '窗口尺寸必须大于 0。'
@@ -133,6 +134,12 @@ function Get-MenuWindowPosition {
     $candidateTop = [double]$CurrentTop
     if (-not [double]::IsNaN($candidateLeft) -and -not [double]::IsInfinity($candidateLeft)) { $desiredLeft = $candidateLeft }
     if (-not [double]::IsNaN($candidateTop) -and -not [double]::IsInfinity($candidateTop)) { $desiredTop = $candidateTop }
+  }
+  elseif ($Mode -eq 'PreserveBottom' -and $null -ne $CurrentLeft -and $null -ne $CurrentBottom) {
+    $candidateLeft = [double]$CurrentLeft
+    $candidateBottom = [double]$CurrentBottom
+    if (-not [double]::IsNaN($candidateLeft) -and -not [double]::IsInfinity($candidateLeft)) { $desiredLeft = $candidateLeft }
+    if (-not [double]::IsNaN($candidateBottom) -and -not [double]::IsInfinity($candidateBottom)) { $desiredTop = $candidateBottom - $WindowHeight }
   }
   $left = [math]::Max($minLeft, [math]::Min($maxLeft, $desiredLeft))
   $top = [math]::Max($minTop, [math]::Min($maxTop, $desiredTop))
