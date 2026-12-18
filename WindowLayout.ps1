@@ -172,3 +172,27 @@ function Test-MenuRectWithinWorkArea {
   if (($Top + $Height) -gt ($workBottom + $epsilon)) { return $false }
   return $true
 }
+
+function ConvertTo-SliderSnappedWatts {
+  # 功耗滑轨：把鼠标点击位置（相对滑轨的 X 坐标）换算成最近的档位数值。
+  # 滑块圆心从 ThumbWidth/2 移动到 TrackWidth-ThumbWidth/2，对应 Minimum~Maximum。
+  param(
+    [double]$X,
+    [double]$TrackWidth,
+    [double]$ThumbWidth = 20.0,
+    [double]$Minimum = 12.0,
+    [double]$Maximum = 24.0,
+    [double]$Step = 2.0
+  )
+  if ([double]::IsNaN($TrackWidth) -or [double]::IsInfinity($TrackWidth) -or $TrackWidth -le $ThumbWidth) { return [double]$Minimum }
+  if ($Step -le 0) { return [double]$Minimum }
+  $usableWidth = $TrackWidth - $ThumbWidth
+  $fraction = ($X - ($ThumbWidth / 2.0)) / $usableWidth
+  if ($fraction -lt 0.0) { $fraction = 0.0 } elseif ($fraction -gt 1.0) { $fraction = 1.0 }
+  $rawWatts = $Minimum + $fraction * ($Maximum - $Minimum)
+  $stepsFromMinimum = [math]::Floor((($rawWatts - $Minimum) / $Step) + 0.5)
+  $snappedWatts = $Minimum + $stepsFromMinimum * $Step
+  if ($snappedWatts -lt $Minimum) { $snappedWatts = $Minimum }
+  if ($snappedWatts -gt $Maximum) { $snappedWatts = $Maximum }
+  return [double]$snappedWatts
+}

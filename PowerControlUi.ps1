@@ -1136,6 +1136,22 @@ $wattSlider.Add_ValueChanged({
   Update-Display
 })
 
+$wattSlider.Add_PreviewMouseLeftButtonDown({
+  param($sender, $eventArgs)
+  if ($eventArgs.ChangedButton -ne [System.Windows.Input.MouseButton]::Left) { return }
+  $track = $wattSlider.Template.FindName('PART_Track', $wattSlider)
+  if ($null -eq $track -or $null -eq $track.Thumb) { return }
+  # 按在滑块圆点上时交给它自己拖动。
+  $thumbPoint = $eventArgs.GetPosition($track.Thumb)
+  if ($thumbPoint.X -ge 0 -and $thumbPoint.X -le $track.Thumb.ActualWidth -and $thumbPoint.Y -ge 0 -and $thumbPoint.Y -le $track.Thumb.ActualHeight) { return }
+  # 按在滑轨其它位置时直接跳到所点档位（12~24W，每档 2W），不再一次只挪一档。
+  $sliderWidth = $wattSlider.ActualWidth
+  if ($sliderWidth -le 20) { return }
+  $point = $eventArgs.GetPosition($wattSlider)
+  $wattSlider.Value = ConvertTo-SliderSnappedWatts -X $point.X -TrackWidth $sliderWidth -ThumbWidth 20.0 -Minimum 12.0 -Maximum 24.0 -Step 2.0
+  $eventArgs.Handled = $true
+})
+
 function ConvertTo-CustomWatts {
   param([string]$Text, [ref]$Value, [ref]$Reason)
   $parsedValue = 0.0
@@ -1854,8 +1870,11 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
 
     protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
     {
-        e.TextColor = e.Item.Enabled ? text : Color.FromArgb(130, text);
-        base.OnRenderItemText(e);
+        // 文字在菜单项内水平、垂直居中，四边留白一致；+1px 抵消字形左侧留白偏差。
+        Color color = e.Item.Enabled ? text : Color.FromArgb(130, text);
+        Rectangle bounds = new Rectangle(1, 0, e.Item.Width, e.Item.Height);
+        TextRenderer.DrawText(e.Graphics, e.Item.Text, e.Item.Font, bounds, color,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
     }
 }
 '@
@@ -1914,28 +1933,47 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
     $script:HostTray.Icon = [System.Drawing.SystemIcons]::Information
   }
   $script:HostTray.Text = 'PowerSavingPlan｜点击调整功耗'
+  $trayMenuFont = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
   $script:HostTrayMenu = New-Object System.Windows.Forms.ContextMenuStrip
   $script:HostTrayMenu.Renderer = $script:TrayMenuRenderer
-  $script:HostTrayMenu.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+  $script:HostTrayMenu.Font = $trayMenuFont
   $script:HostTrayMenu.ShowImageMargin = $false
   $script:HostTrayMenu.ShowCheckMargin = $false
   $script:HostTrayMenu.DropShadowEnabled = $false
-  $script:HostTrayMenu.Padding = New-Object System.Windows.Forms.Padding(4, 4, 4, 4)
+  $script:HostTrayMenu.AutoSize = $false
   $script:HostTrayMenu.BackColor = $trayMenuBackground
   $script:HostTrayMenu.ForeColor = $trayMenuText
-  $script:HostTrayMenu.MinimumSize = New-Object System.Drawing.Size(176, 0)
   $script:HostTrayMenu.Add_HandleCreated({ Set-TrayMenuRegion -Menu $script:HostTrayMenu })
   $script:HostTrayMenu.Add_SizeChanged({ Set-TrayMenuRegion -Menu $script:HostTrayMenu })
 
+  # 按文字实际尺寸定菜单项大小，四边留出相同空白，文字在菜单项里水平、垂直居中。
+  $trayMenuTextWidth = 0
+  $trayMenuTextHeight = 0
+  foreach ($trayMenuLabel in @('调整功耗', '关闭程序')) {
+    $measuredSize = [System.Windows.Forms.TextRenderer]::MeasureText($trayMenuLabel, $trayMenuFont, (New-Object System.Drawing.Size(0, 0)), [System.Windows.Forms.TextFormatFlags]::NoPadding)
+    if ($measuredSize.Width -gt $trayMenuTextWidth) { $trayMenuTextWidth = $measuredSize.Width }
+    if ($measuredSize.Height -gt $trayMenuTextHeight) { $trayMenuTextHeight = $measuredSize.Height }
+  }
+  # 文字绘制框比字形墨迹略大（左右各含约 5px 字距、上下各含约 3px 行距），按此补偿后四边留白约 14px：
+  # 水平：textWidth + 18；垂直：textHeight + 21。悬停高亮内缩 (3,2) 后四边留白基本一致。
+  $trayMenuItemWidth = $trayMenuTextWidth + 18
+  $trayMenuItemHeight = $trayMenuTextHeight + 21
+
   $hostMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem
   $hostMenuItem.Text = '调整功耗'
-  $hostMenuItem.Padding = New-Object System.Windows.Forms.Padding(12, 7, 12, 7)
+  $hostMenuItem.AutoSize = $false
+  $hostMenuItem.Size = New-Object System.Drawing.Size($trayMenuItemWidth, $trayMenuItemHeight)
+  $hostMenuItem.Padding = New-Object System.Windows.Forms.Padding(0)
+  $hostMenuItem.Margin = New-Object System.Windows.Forms.Padding(0)
   $hostMenuItem.Add_Click({ Show-PreloadedMenu })
   [void]$script:HostTrayMenu.Items.Add($hostMenuItem)
 
   $hostExitMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem
   $hostExitMenuItem.Text = '关闭程序'
-  $hostExitMenuItem.Padding = New-Object System.Windows.Forms.Padding(12, 7, 12, 7)
+  $hostExitMenuItem.AutoSize = $false
+  $hostExitMenuItem.Size = New-Object System.Drawing.Size($trayMenuItemWidth, $trayMenuItemHeight)
+  $hostExitMenuItem.Padding = New-Object System.Windows.Forms.Padding(0)
+  $hostExitMenuItem.Margin = New-Object System.Windows.Forms.Padding(0)
   $hostExitMenuItem.Add_Click({
     if ($script:isClosing) { return }
     # 若后台省电仍在运行，先写停止请求让 worker 恢复原电源方案，再退出托盘与窗口。
@@ -1948,6 +1986,10 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
     [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
   })
   [void]$script:HostTrayMenu.Items.Add($hostExitMenuItem)
+  # ContextMenuStrip 默认自动宽度至少 128 且不随菜单项收缩，外包一层左侧 8px 空白导致文字偏左；
+  # 关闭自动尺寸并把菜单宽度固定为菜单项宽度，使左右留白与上下留白一致。
+  $trayMenuHeight = ($trayMenuItemHeight * $script:HostTrayMenu.Items.Count) + $script:HostTrayMenu.Padding.Top + $script:HostTrayMenu.Padding.Bottom
+  $script:HostTrayMenu.Size = New-Object System.Drawing.Size($trayMenuItemWidth, $trayMenuHeight)
   $script:HostTray.Add_MouseClick({
     if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Show-PreloadedMenu }
   })
@@ -1958,6 +2000,10 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
     $probeExitCount = @($script:HostTrayMenu.Items | Where-Object { $_.Text -eq '关闭程序' }).Count
     Write-Output ('TRAY_MENU_ITEMS=' + ($probeItems -join '|'))
     Write-Output ('TRAY_MENU_MIN_WIDTH=' + $script:HostTrayMenu.MinimumSize.Width)
+    Write-Output ('TRAY_MENU_SIZE=' + $script:HostTrayMenu.Width + 'x' + $script:HostTrayMenu.Height)
+    Write-Output ('TRAY_MENU_ITEM_SIZE=' + $hostMenuItem.Width + 'x' + $hostMenuItem.Height)
+    Write-Output ('TRAY_MENU_EXIT_ITEM_SIZE=' + $hostExitMenuItem.Width + 'x' + $hostExitMenuItem.Height)
+    Write-Output ('TRAY_MENU_TEXT_SIZE=' + $trayMenuTextWidth + 'x' + $trayMenuTextHeight)
     Write-Output ('TRAY_MENU_RENDERER=' + $script:TrayMenuRenderer.GetType().Name)
     Write-Output ('TRAY_MENU_EXIT_COUNT=' + $probeExitCount)
     $script:HostTrayMenu.Dispose()

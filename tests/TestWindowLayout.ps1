@@ -185,4 +185,25 @@ Assert-True (-not (Test-MenuRectWithinWorkArea -WorkArea $area1080 -Left 12 -Top
 Assert-Throws { Get-MenuWindowPosition -WorkArea $area1080 -WindowWidth 0 -WindowHeight 100 -Mode BottomRight } '零窗口宽度未拒绝'
 Assert-Throws { Get-MenuLayoutMetrics -WorkArea ([pscustomobject]@{ Left = 0; Top = 0; Right = 0; Bottom = 100 }) -BaseWidth 388 -NormalBaseHeight 398 -CompactBaseHeight 360 } '无效工作区未拒绝'
 
-Write-Output ("窗口布局测试通过：{0} 项断言（DPI换算、缩放70%下限、紧凑布局、横纵滚动、四边定位与保留位置夹紧）。" -f $script:assertCount)
+# 16. 功耗滑轨点击换档：点哪里就跳到最近档位（12~24W，每档 2W）
+Assert-Close (ConvertTo-SliderSnappedWatts -X 10 -TrackWidth 340) 12 '滑轨最左端应为 12W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X 330 -TrackWidth 340) 24 '滑轨最右端应为 24W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X 170 -TrackWidth 340) 18 '滑轨正中应为 18W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X 0 -TrackWidth 340) 12 '左端外点击应夹到 12W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X 400 -TrackWidth 340) 24 '右端外点击应夹到 24W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X (10 + 320 * 10 / 12) -TrackWidth 340) 22 '点击 22W 刻度应到 22W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X (10 + 320 * 4 / 12) -TrackWidth 340) 16 '点击 16W 刻度应到 16W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X (10 + 320 * 5 / 12) -TrackWidth 340) 18 '17W 中点应按四舍五入进到 18W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X 143 -TrackWidth 340) 16 '17W 中点略左应保持 16W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X 144 -TrackWidth 340) 18 '17W 中点略右应进到 18W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X 170 -TrackWidth 20) 12 '滑轨宽度不大于滑块宽度时应回退 12W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X 170 -TrackWidth 10) 12 '滑轨宽度过小时应回退 12W'
+Assert-Close (ConvertTo-SliderSnappedWatts -X 170 -TrackWidth ([double]::NaN)) 12 '滑轨宽度为 NaN 时应回退 12W'
+
+# 17. 主界面滑轨已接入“点哪档跳哪档”，点击滑块圆点仍交给拖动
+$uiSource = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'PowerControlUi.ps1'), [System.Text.Encoding]::UTF8)
+Assert-True ($uiSource.Contains('$wattSlider.Add_PreviewMouseLeftButtonDown({')) '主界面滑轨应注册左键按下处理器'
+Assert-True ($uiSource.Contains('ConvertTo-SliderSnappedWatts -X $point.X -TrackWidth $sliderWidth')) '滑轨点击处理器应调用档位换算函数'
+Assert-True ($uiSource.Contains('$thumbPoint.X -ge 0 -and $thumbPoint.X -le $track.Thumb.ActualWidth')) '按在滑块圆点上时应放行给拖动逻辑'
+
+Write-Output ("窗口布局测试通过：{0} 项断言（DPI换算、缩放70%下限、紧凑布局、横纵滚动、四边定位与保留位置夹紧、滑轨点击换档）。" -f $script:assertCount)
