@@ -24,6 +24,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '功耗配置校验.ps1')
 . (Join-Path $PSScriptRoot '进程互斥锁.ps1')
 . (Join-Path $PSScriptRoot '文件原子写入.ps1')
+. (Join-Path $PSScriptRoot '通知功能.ps1')
 $PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $PlanName = '动态省电'
 $BoostGuid = 'be337238-0d82-4146-a960-4f3749d470c7'
@@ -35,7 +36,6 @@ $MaximumMaxCpu = 90
 $MaximumTargetWatts = 18.0
 $MinimumTargetWatts = 12.0
 $SettingsPath = Join-Path $PSScriptRoot '功耗设置.json'
-$ToastLogoPath = Join-Path $PSScriptRoot '功耗图标.png'
 $TrayIconPath = Join-Path $PSScriptRoot '功耗托盘图标.ico'
 $UiLauncherPath = Join-Path $PSScriptRoot '打开功耗调节.vbs'
 $UiHostLauncherPath = Join-Path $PSScriptRoot '启动功耗托盘.vbs'
@@ -48,9 +48,6 @@ $StatusPath = Join-Path $LogDir '当前状态.txt'
 $StatePath = Join-Path $PSScriptRoot '运行状态.json'
 $TransactionPath = Join-Path $PSScriptRoot '电源方案事务.json'
 $StopPath = Join-Path $PSScriptRoot '停止省电.request'
-$ToastAppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
-$ToastTag = 'DoubaoBatterySaverStatus'
-$ToastUpdateSeconds = 30
 $ControlMutexName = 'Global\DoubaoBatterySaver.Control'
 $WorkerMutexName = 'Global\DoubaoBatterySaver.Worker'
 $ControlMutexTimeoutSeconds = 10
@@ -221,54 +218,6 @@ function Write-Log {
     }
   }
   catch { }
-}
-
-function Show-Notification {
-  param(
-    [string]$Title,
-    [string]$Message,
-    [switch]$Silent
-  )
-  try {
-    # 系统Toast：短横幅约5秒；同一Tag/Group会被最新状态替换并保留在通知中心。
-    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-    $safeTitle = [Security.SecurityElement]::Escape($Title)
-    $safeMessage = [Security.SecurityElement]::Escape($Message)
-    $logoXml = ''
-    if (Test-Path -LiteralPath $ToastLogoPath) {
-      $logoUri = ([System.Uri]$ToastLogoPath).AbsoluteUri
-      $safeLogoUri = [Security.SecurityElement]::Escape($logoUri)
-      $logoXml = "<image placement=`"appLogoOverride`" src=`"$safeLogoUri`" alt=`"功耗控制`"/>"
-    }
-    $toastXml = "<toast duration=`"short`"><visual><binding template=`"ToastGeneric`">$logoXml<text>$safeTitle</text><text>$safeMessage</text></binding></visual><actions><action content=`"调整功耗`" arguments=`"doubao-battery-saver://adjust`" activationType=`"protocol`"/></actions><audio silent=`"true`"/></toast>"
-    $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-    $xml.LoadXml($toastXml)
-    $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
-    $toast.Tag = $ToastTag
-    $toast.Group = $ToastTag
-    $toast.SuppressPopup = [bool]$Silent
-    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($ToastAppId).Show($toast)
-  }
-  catch {
-    Write-Log "Toast通知失败：$($_.Exception.Message)"
-    # 系统Toast不可用时保留旧气泡作为兜底。
-    try {
-      Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
-      Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
-      $notify = New-Object System.Windows.Forms.NotifyIcon
-      $notify.Icon = [System.Drawing.SystemIcons]::Information
-      $notify.BalloonTipTitle = $Title
-      $notify.BalloonTipText = $Message
-      $notify.Visible = $true
-      $notify.ShowBalloonTip(5000)
-      Start-Sleep -Milliseconds 800
-      $notify.Dispose()
-    }
-    catch {
-      Write-Log "备用气泡通知也失败：$($_.Exception.Message)"
-    }
-  }
 }
 
 function Get-ActiveSchemeGuid {
@@ -685,8 +634,7 @@ function Write-RunningStatus {
     [double]$TargetWatts,
     [double]$Cap,
     [bool]$AutoAdjust,
-    [int]$CurrentMax,
-    [switch]$UpdateToast
+    [int]$CurrentMax
   )
   $estimate = '无法估算'
   if ($AverageWatts -gt 0.5) {
@@ -700,12 +648,6 @@ function Write-RunningStatus {
     }
   }
   catch { }
-
-  if ($UpdateToast) {
-    $autoText = if ($AutoAdjust) { '自动调节' } else { '固定目标' }
-    $toastMessage = "平均放电 {0:N1}W｜目标 {1:N1}W`n{2}｜上限 {3}W｜CPU {4}%`n剩余 {5}%（约 {6:N1}Wh）｜预计 {7}" -f $AverageWatts, $TargetWatts, $autoText, $Cap.ToString('0.#'), $CurrentMax, $Reading.ChargePercent, $Reading.RemainingWh, $estimate
-    Show-Notification -Title '省电运行中' -Message $toastMessage -Silent
-  }
 }
 
 function Get-SafePropertyValue {
@@ -1008,7 +950,7 @@ function Disable-PowerSaving {
 
     Write-Log '已执行-Off，停止动态省电并恢复原电源方案。'
     if ($wasRunning) {
-      Show-Notification -Title '动态省电已关闭' -Message '已恢复原电源方案。'
+      Send-NotificationRequest -Title '动态省电已关闭' -Message '已恢复原电源方案。' -QueueDir $NotificationQueueDir
     }
     Write-Output '动态省电已关闭，已恢复原电源方案。'
   }
@@ -1061,6 +1003,7 @@ function Start-Worker {
     $autoAdjust = [bool]$control.AutoAdjust
     $target = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
     $workerInstanceId = [guid]::NewGuid().ToString('N')
+    Clear-NotificationQueue -QueueDir $NotificationQueueDir
 
     try {
       $setup = New-PowerSavingSetup -WorkerInstanceId $workerInstanceId
@@ -1093,7 +1036,7 @@ function Start-Worker {
 
       Initialize-TrayIcon
       Write-Log "动态省电已生效：关闭睿频，EPP $EppValue，CPU初始上限 $InitialMaxCpu%，软上限$($cap)W，自动调节=$autoAdjust。托盘调节入口已显示。"
-      Show-Notification -Title '动态省电已开启' -Message "睿频已关闭，当前目标约 $($target.ToString('N1'))W，软上限$($cap.ToString('0.#'))W。"
+      Send-NotificationRequest -Title '动态省电已开启' -Message "睿频已关闭，当前目标约 $($target.ToString('N1'))W，软上限$($cap.ToString('0.#'))W。" -QueueDir $NotificationQueueDir
     }
     catch {
       $setupError = $_.Exception.Message
@@ -1110,7 +1053,6 @@ function Start-Worker {
   $recent = New-Object 'System.Collections.Generic.List[double]'
   $lastAdjust = Get-Date
   $lastStatus = [DateTime]::MinValue
-  $lastToast = [DateTime]::MinValue
   $warnedCeiling = $false
 
   try {
@@ -1147,7 +1089,7 @@ function Start-Worker {
         Save-State -State $state
         $lastAdjust = (Get-Date).AddSeconds(-$AdjustSeconds)
         Write-Log "已应用调节窗口设置：软上限$($cap)W，自动调节=$autoAdjust。"
-        Show-Notification -Title '功耗设置已更新' -Message "软上限 $($cap.ToString('0.#'))W｜自动调节 $(if ($autoAdjust) { '已开启' } else { '已关闭' })" -Silent
+        Send-NotificationRequest -Title '功耗设置已更新' -Message "软上限 $($cap.ToString('0.#'))W｜自动调节 $(if ($autoAdjust) { '已开启' } else { '已关闭' })" -Silent -QueueDir $NotificationQueueDir
       }
 
       $active = Get-ActiveSchemeGuid
@@ -1188,7 +1130,7 @@ function Start-Worker {
         }
         elseif ($average -gt $cap -and $oldMax -le $MinimumMaxCpu -and -not $warnedCeiling) {
           Write-Log ("CPU已到下限，平均放电仍约{0:N1}W，超过软上限{1}W。未自动关闭程序或调整亮度。" -f $average, $cap)
-          Show-Notification -Title "仍高于$($cap.ToString('0.#'))W控制目标" -Message 'CPU已到下限。请降低屏幕亮度、确认独显关闭，或减少外设和后台负载。'
+          Send-NotificationRequest -Title "仍高于$($cap.ToString('0.#'))W控制目标" -Message 'CPU已到下限。请降低屏幕亮度、确认独显关闭，或减少外设和后台负载。' -QueueDir $NotificationQueueDir
           $warnedCeiling = $true
         }
         elseif ($average -le $cap) {
@@ -1205,9 +1147,7 @@ function Start-Worker {
         $statusAverage = 0.0
         if ($recent.Count -gt 0) { $statusAverage = ($recent | Measure-Object -Average).Average }
         $currentTarget = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
-        $updateToast = ((Get-Date) - $lastToast).TotalSeconds -ge $ToastUpdateSeconds
-        Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts $currentTarget -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax) -UpdateToast:$updateToast
-        if ($updateToast) { $lastToast = Get-Date }
+        Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts $currentTarget -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax)
         $lastStatus = Get-Date
       }
       Wait-WorkerInterval -Seconds $SampleSeconds
