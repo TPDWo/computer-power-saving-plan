@@ -19,6 +19,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '文件原子写入.ps1')
 . (Join-Path $PSScriptRoot '通知功能.ps1')
 . (Join-Path $PSScriptRoot '传感器质量.ps1')
+. (Join-Path $PSScriptRoot '窗口布局.ps1')
 
 $SettingsPath = Join-Path $PSScriptRoot '功耗设置.json'
 $LogoPath = Join-Path $PSScriptRoot '功耗图标.png'
@@ -60,11 +61,94 @@ if ($ShowRequest) {
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+public sealed class BatteryMenuMonitorData {
+  public int Left;
+  public int Top;
+  public int Right;
+  public int Bottom;
+  public uint DpiX;
+  public uint DpiY;
+}
 public static class BatteryMenuDpi {
+  [StructLayout(LayoutKind.Sequential)]
+  private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [StructLayout(LayoutKind.Sequential)]
+  private struct POINT { public int X; public int Y; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+  private struct MONITORINFO {
+    public int cbSize;
+    public RECT rcMonitor;
+    public RECT rcWork;
+    public uint dwFlags;
+  }
   [DllImport("user32.dll", SetLastError = true)]
   private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")]
+  private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+  [DllImport("user32.dll")]
+  private static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+  [DllImport("user32.dll", CharSet = CharSet.Auto)]
+  private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+  [DllImport("user32.dll")]
+  private static extern bool GetCursorPos(out POINT lpPoint);
+  [DllImport("shcore.dll")]
+  private static extern int GetDpiForMonitor(IntPtr hmon, int dpiType, out uint dpiX, out uint dpiY);
+
   public static void Enable() {
     try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+  }
+  private static BatteryMenuMonitorData FromHandle(IntPtr hMonitor) {
+    if (hMonitor == IntPtr.Zero) { return null; }
+    MONITORINFO info = new MONITORINFO();
+    info.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+    if (!GetMonitorInfo(hMonitor, ref info)) { return null; }
+    uint dx = 96;
+    uint dy = 96;
+    try {
+      if (GetDpiForMonitor(hMonitor, 0, out dx, out dy) != 0 || dx == 0 || dy == 0) {
+        dx = 96;
+        dy = 96;
+      }
+    }
+    catch {
+      dx = 96;
+      dy = 96;
+    }
+    BatteryMenuMonitorData data = new BatteryMenuMonitorData();
+    data.Left = info.rcWork.Left;
+    data.Top = info.rcWork.Top;
+    data.Right = info.rcWork.Right;
+    data.Bottom = info.rcWork.Bottom;
+    data.DpiX = dx;
+    data.DpiY = dy;
+    return data;
+  }
+  public static BatteryMenuMonitorData GetMonitorForPoint(int x, int y) {
+    try {
+      POINT point = new POINT();
+      point.X = x;
+      point.Y = y;
+      return FromHandle(MonitorFromPoint(point, 2));
+    }
+    catch { return null; }
+  }
+  public static BatteryMenuMonitorData GetCursorMonitor() {
+    try {
+      POINT point;
+      if (!GetCursorPos(out point)) { return null; }
+      return FromHandle(MonitorFromPoint(point, 2));
+    }
+    catch { return null; }
+  }
+  public static BatteryMenuMonitorData GetMonitorForWindow(IntPtr hwnd) {
+    try {
+      if (hwnd == IntPtr.Zero) { return null; }
+      return FromHandle(MonitorFromWindow(hwnd, 2));
+    }
+    catch { return null; }
+  }
+  public static BatteryMenuMonitorData GetPrimaryMonitor() {
+    return GetMonitorForPoint(0, 0);
   }
 }
 '@
@@ -211,11 +295,13 @@ $xaml = @"
       </Setter>
     </Style>
   </Window.Resources>
+  <ScrollViewer x:Name="MenuScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                Focusable="False" Background="Transparent">
   <Border x:Name="RootBorder" Width="388" CornerRadius="10" Background="$windowBrush" BorderBrush="$borderBrush" BorderThickness="1">
     <Border.LayoutTransform>
       <ScaleTransform x:Name="MenuScale" ScaleX="0.85" ScaleY="0.85"/>
     </Border.LayoutTransform>
-    <Grid Margin="18,14,18,18">
+    <Grid x:Name="RootGrid" Margin="18,14,18,18">
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto"/>
         <RowDefinition Height="Auto"/>
@@ -244,7 +330,7 @@ $xaml = @"
         </Button>
       </Grid>
 
-      <Border Grid.Row="1" Margin="0,12,0,0" Padding="14,12" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
+      <Border x:Name="SummaryCard" Grid.Row="1" Margin="0,12,0,0" Padding="14,12" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
         <Grid>
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -259,7 +345,7 @@ $xaml = @"
         </Grid>
       </Border>
 
-      <Grid Grid.Row="2" Margin="14,12,14,0">
+      <Grid x:Name="WattSection" Grid.Row="2" Margin="14,12,14,0">
         <Grid.RowDefinitions>
           <RowDefinition Height="Auto"/>
           <RowDefinition Height="Auto"/>
@@ -284,7 +370,7 @@ $xaml = @"
         </Canvas>
       </Grid>
 
-      <Border Grid.Row="3" Margin="0,12,0,0" Padding="14,11" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
+      <Border x:Name="AutoCard" Grid.Row="3" Margin="0,12,0,0" Padding="14,11" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
         <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Grid.Column="0" VerticalAlignment="Center">
@@ -309,40 +395,45 @@ $xaml = @"
         </Grid>
       </Border>
 
-      <Border x:Name="CustomPanel" Grid.Row="2" Grid.RowSpan="4" Panel.ZIndex="20"
-              HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-52,14,0"
+      <Border x:Name="CustomPanel" Grid.Row="4" Margin="0,10,0,0"
               Padding="10,9" CornerRadius="7" Background="$windowBrush" BorderBrush="$borderBrush" BorderThickness="1"
               Visibility="Collapsed">
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
           <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="52"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="52"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/>
           </Grid.ColumnDefinitions>
           <TextBox x:Name="CustomWatts" Grid.Row="0" Grid.Column="0" Width="52" Height="30" Padding="2,0"
                    VerticalContentAlignment="Center" TextAlignment="Center" Focusable="True" IsTabStop="True"
                    Background="$inputBrush" Foreground="$textBrush" CaretBrush="$textBrush" BorderBrush="$borderBrush" FontSize="13"/>
           <TextBlock Grid.Row="0" Grid.Column="1" Margin="6,0,8,0" VerticalAlignment="Center" Text="W" FontSize="12" Foreground="$secondaryBrush"/>
-          <Button x:Name="CustomAccept" Grid.Row="0" Grid.Column="2" Height="30" MinWidth="52" Padding="8,0" FontSize="11" VerticalAlignment="Center" Content="确定"/>
+          <Button x:Name="CustomAccept" Grid.Row="0" Grid.Column="2" Height="30" MinWidth="52" Padding="8,0" FontSize="11"
+                  HorizontalAlignment="Right" VerticalAlignment="Center" Content="确定"/>
           <TextBlock x:Name="CustomError" Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,6,0,0"
-                     Foreground="#FFD13438" FontSize="10" Visibility="Collapsed" Text="请输入有效的瓦数。"/>
+                     Foreground="#FFD13438" FontSize="10" Visibility="Collapsed" TextWrapping="Wrap" Text="请输入有效的瓦数。"/>
         </Grid>
       </Border>
-      <Grid Grid.Row="6" Margin="0,12,0,0" HorizontalAlignment="Right">
+      <Grid x:Name="FooterGrid" Grid.Row="6" Margin="0,12,0,0" HorizontalAlignment="Right">
         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <Button x:Name="CancelButton" Grid.Column="0" Margin="0,0,8,0" Height="36" MinWidth="82" Padding="12,0" VerticalContentAlignment="Center" Content="取消"/>
         <Button x:Name="SaveButton" Grid.Column="1" Style="{StaticResource PrimaryButton}" Height="36" MinWidth="96" Padding="12,0" VerticalContentAlignment="Center" Content="保存设置"/>
       </Grid>
     </Grid>
   </Border>
+  </ScrollViewer>
 </Window>
 "@
 
 $window = [Windows.Markup.XamlReader]::Parse($xaml)
+$menuScroll = $window.FindName('MenuScroll')
 $rootBorder = $window.FindName('RootBorder')
+$rootGrid = $window.FindName('RootGrid')
 $menuScale = $window.FindName('MenuScale')
+$summaryCard = $window.FindName('SummaryCard')
 $capText = $window.FindName('CapText')
 $runtimeText = $window.FindName('RuntimeText')
 $configStatusText = $window.FindName('ConfigStatusText')
+$wattSection = $window.FindName('WattSection')
 $wattSlider = $window.FindName('WattSlider')
 $tickCanvas = $window.FindName('TickCanvas')
 $customButton = $window.FindName('CustomButton')
@@ -350,11 +441,21 @@ $customPanel = $window.FindName('CustomPanel')
 $customWatts = $window.FindName('CustomWatts')
 $customAccept = $window.FindName('CustomAccept')
 $customError = $window.FindName('CustomError')
+$autoCard = $window.FindName('AutoCard')
 $autoToggle = $window.FindName('AutoToggle')
+$footerGrid = $window.FindName('FooterGrid')
 $saveButton = $window.FindName('SaveButton')
 $cancelButton = $window.FindName('CancelButton')
 $closeButton = $window.FindName('CloseButton')
 $headerGrid = $window.FindName('HeaderGrid')
+$script:windowHandle = [IntPtr]::Zero
+$window.Add_SourceInitialized({
+  try {
+    $helper = New-Object System.Windows.Interop.WindowInteropHelper($window)
+    $script:windowHandle = $helper.Handle
+  }
+  catch { $script:windowHandle = [IntPtr]::Zero }
+})
 $script:selectedWatts = $watts
 $script:customMode = $isCustom
 $script:CurrentConfigResult = $script:InitialConfigResult
@@ -533,59 +634,188 @@ $script:isClosing = $false
 $script:isOpen = $false
 $script:finalLeft = 0.0
 $script:finalTop = 0.0
-$script:baseMenuWidth = 388.0
-$script:baseMenuHeight = 0.0
+$script:baseMenuWidth = $script:MenuLayoutBaseWidth
+$script:normalBaseMenuHeight = 0.0
+$script:compactBaseMenuHeight = 0.0
+$script:menuMetricsReady = $false
+$script:compactLayoutActive = $false
+$script:compactLayoutApplied = $false
+$script:currentMonitorInfo = $null
+$script:currentLayoutMetrics = $null
+$script:currentWindowBounds = $null
+
+function Set-CompactLayout {
+  param([bool]$Enabled)
+  if ($script:compactLayoutApplied -and $script:compactLayoutActive -eq $Enabled) { return }
+  if ($Enabled) {
+    $rootGrid.Margin = [System.Windows.Thickness]::new(12.0, 10.0, 12.0, 12.0)
+    $headerGrid.Height = 30.0
+    $summaryCard.Margin = [System.Windows.Thickness]::new(0.0, 8.0, 0.0, 0.0)
+    $summaryCard.Padding = [System.Windows.Thickness]::new(10.0, 10.0, 10.0, 10.0)
+    $wattSection.Margin = [System.Windows.Thickness]::new(8.0, 8.0, 8.0, 0.0)
+    $autoCard.Margin = [System.Windows.Thickness]::new(0.0, 8.0, 0.0, 0.0)
+    $autoCard.Padding = [System.Windows.Thickness]::new(10.0, 9.0, 10.0, 9.0)
+    $customPanel.Margin = [System.Windows.Thickness]::new(0.0, 8.0, 0.0, 0.0)
+    $footerGrid.Margin = [System.Windows.Thickness]::new(0.0, 8.0, 0.0, 0.0)
+  }
+  else {
+    $rootGrid.Margin = [System.Windows.Thickness]::new(18.0, 14.0, 18.0, 18.0)
+    $headerGrid.Height = 34.0
+    $summaryCard.Margin = [System.Windows.Thickness]::new(0.0, 12.0, 0.0, 0.0)
+    $summaryCard.Padding = [System.Windows.Thickness]::new(14.0, 12.0, 14.0, 12.0)
+    $wattSection.Margin = [System.Windows.Thickness]::new(14.0, 12.0, 14.0, 0.0)
+    $autoCard.Margin = [System.Windows.Thickness]::new(0.0, 12.0, 0.0, 0.0)
+    $autoCard.Padding = [System.Windows.Thickness]::new(14.0, 11.0, 14.0, 11.0)
+    $customPanel.Margin = [System.Windows.Thickness]::new(0.0, 10.0, 0.0, 0.0)
+    $footerGrid.Margin = [System.Windows.Thickness]::new(0.0, 12.0, 0.0, 0.0)
+  }
+  $script:compactLayoutApplied = $true
+  $script:compactLayoutActive = $Enabled
+}
 
 function Initialize-MenuMetrics {
-  if ($script:baseMenuHeight -gt 0) { return }
-  # 在窗口不可见时测量一次100%布局，作为所有DPI和分辨率下统一的基准。
+  if ($script:menuMetricsReady) { return }
+  # 在窗口不可见时测量正常/紧凑两种100%布局高度，作为各种DPI和分辨率下的统一基准。
   $oldScaleX = $menuScale.ScaleX
   $oldScaleY = $menuScale.ScaleY
   $menuScale.ScaleX = 1.0
   $menuScale.ScaleY = 1.0
+  $measureSize = [System.Windows.Size]::new($script:baseMenuWidth, [double]::PositiveInfinity)
+
+  Set-CompactLayout -Enabled $false
   $window.UpdateLayout()
-  $script:baseMenuHeight = [double]$rootBorder.ActualHeight
-  if ($script:baseMenuHeight -le 0) { $script:baseMenuHeight = [double]$rootBorder.DesiredSize.Height }
-  if ($script:baseMenuHeight -le 0) { $script:baseMenuHeight = 398.0 }
+  $rootBorder.Measure($measureSize)
+  $normalHeight = [double]$rootBorder.DesiredSize.Height
+  if ($normalHeight -le 0) { $normalHeight = [double]$rootBorder.ActualHeight }
+  if ($normalHeight -le 0) { $normalHeight = [double]$script:MenuLayoutDefaultHeight }
+
+  Set-CompactLayout -Enabled $true
+  $window.UpdateLayout()
+  $rootBorder.Measure($measureSize)
+  $compactHeight = [double]$rootBorder.DesiredSize.Height
+  if ($compactHeight -le 0) { $compactHeight = [double]$rootBorder.ActualHeight }
+  if ($compactHeight -le 0 -or $compactHeight -gt $normalHeight) { $compactHeight = $normalHeight }
+
+  Set-CompactLayout -Enabled $false
   $menuScale.ScaleX = $oldScaleX
   $menuScale.ScaleY = $oldScaleY
+  $script:normalBaseMenuHeight = $normalHeight
+  $script:compactBaseMenuHeight = $compactHeight
+  $script:menuMetricsReady = $true
+  $window.UpdateLayout()
 }
 
-function Get-FitMenuScale {
-  param([double]$AreaWidth, [double]$AreaHeight)
+function Get-MenuMonitorInfo {
+  param([ValidateSet('Open', 'Current')][string]$Mode = 'Open')
+  $data = $null
+  try {
+    if ($Mode -eq 'Current' -and $script:windowHandle -ne [IntPtr]::Zero) {
+      $data = [BatteryMenuDpi]::GetMonitorForWindow($script:windowHandle)
+    }
+    elseif ($Mode -eq 'Open') {
+      $data = [BatteryMenuDpi]::GetCursorMonitor()
+    }
+    if ($null -eq $data) { $data = [BatteryMenuDpi]::GetPrimaryMonitor() }
+  }
+  catch { $data = $null }
+  if ($null -ne $data) {
+    $physicalLeft = [int]$data.Left
+    $physicalTop = [int]$data.Top
+    $physicalWidth = [int]$data.Right - [int]$data.Left
+    $physicalHeight = [int]$data.Bottom - [int]$data.Top
+    $dpiX = [double]$data.DpiX
+    $dpiY = [double]$data.DpiY
+    if ($physicalWidth -gt 0 -and $physicalHeight -gt 0) {
+      $workArea = New-MenuDipWorkArea -Left ([double]$physicalLeft) -Top ([double]$physicalTop) -Width ([double]$physicalWidth) -Height ([double]$physicalHeight) -DpiX $dpiX -DpiY $dpiY
+      return [pscustomobject]@{
+        WorkArea = $workArea
+        PhysicalLeft = $physicalLeft
+        PhysicalTop = $physicalTop
+        PhysicalWidth = $physicalWidth
+        PhysicalHeight = $physicalHeight
+        DpiX = $dpiX
+        DpiY = $dpiY
+        IsFallback = $false
+      }
+    }
+  }
+  $area = [System.Windows.SystemParameters]::WorkArea
+  $fallbackArea = [pscustomobject]@{
+    Left = [double]$area.Left
+    Top = [double]$area.Top
+    Width = [double]$area.Width
+    Height = [double]$area.Height
+    Right = [double]$area.Right
+    Bottom = [double]$area.Bottom
+    DpiX = 96.0
+    DpiY = 96.0
+  }
+  return [pscustomobject]@{
+    WorkArea = $fallbackArea
+    PhysicalLeft = 0
+    PhysicalTop = 0
+    PhysicalWidth = 0
+    PhysicalHeight = 0
+    DpiX = 96.0
+    DpiY = 96.0
+    IsFallback = $true
+  }
+}
+
+function Apply-MenuLayoutMetrics {
+  param([Parameter(Mandatory = $true)][object]$Metrics)
+  Set-CompactLayout -Enabled ([bool]$Metrics.UseCompact)
+  $menuScale.ScaleX = [double]$Metrics.Scale
+  $menuScale.ScaleY = [double]$Metrics.Scale
+  $menuScroll.MaxWidth = [double]$Metrics.MaxWindowWidth
+  $menuScroll.MaxHeight = [double]$Metrics.MaxWindowHeight
+  $window.MaxWidth = [double]$Metrics.MaxWindowWidth
+  $window.MaxHeight = [double]$Metrics.MaxWindowHeight
+  $window.UpdateLayout()
+  $actualWidth = [double]$window.ActualWidth
+  $actualHeight = [double]$window.ActualHeight
+  if ([double]::IsNaN($actualWidth) -or [double]::IsInfinity($actualWidth) -or $actualWidth -le 0) { $actualWidth = [double]$Metrics.WindowWidth }
+  if ([double]::IsNaN($actualHeight) -or [double]::IsInfinity($actualHeight) -or $actualHeight -le 0) { $actualHeight = [double]$Metrics.WindowHeight }
+  if ($actualWidth -gt [double]$Metrics.MaxWindowWidth) { $actualWidth = [double]$Metrics.MaxWindowWidth }
+  if ($actualHeight -gt [double]$Metrics.MaxWindowHeight) { $actualHeight = [double]$Metrics.MaxWindowHeight }
+  return [pscustomobject]@{ Width = $actualWidth; Height = $actualHeight }
+}
+
+function Update-MenuLayout {
+  param(
+    [ValidateSet('BottomRight', 'Preserve')][string]$PositionMode = 'Preserve',
+    [ValidateSet('Open', 'Current')][string]$MonitorMode = 'Current'
+  )
   Initialize-MenuMetrics
-  $availableWidth = [math]::Max(1.0, $AreaWidth - 24.0)
-  $availableHeight = [math]::Max(1.0, $AreaHeight - 24.0)
-  $fitScale = [math]::Min($availableWidth / $script:baseMenuWidth, $availableHeight / $script:baseMenuHeight)
-  # 正常屏幕保持最初尺寸的85%；只有工作区不足时才继续缩小，避免超出屏幕。
-  return [math]::Max(0.20, [math]::Min(0.85, $fitScale))
-}
-
-function Update-MenuScale {
-  $area = [System.Windows.SystemParameters]::WorkArea
-  $scale = Get-FitMenuScale -AreaWidth $area.Width -AreaHeight $area.Height
-  $menuScale.ScaleX = $scale
-  $menuScale.ScaleY = $scale
-}
-
-$positionWindow = {
-  $area = [System.Windows.SystemParameters]::WorkArea
-  $windowWidth = [double]$window.ActualWidth
-  $windowHeight = [double]$window.ActualHeight
-  if ($windowWidth -le 0) { $windowWidth = $script:baseMenuWidth * $menuScale.ScaleX }
-  if ($windowHeight -le 0) { $windowHeight = $script:baseMenuHeight * $menuScale.ScaleY }
-  $left = $area.Right - $windowWidth - 12.0
-  $top = $area.Bottom - $windowHeight - 12.0
-  # 分辨率或DPI变化后，防止旧坐标把窗口留在屏幕外。
-  $script:finalLeft = [math]::Max($area.Left + 12.0, $left)
-  $script:finalTop = [math]::Max($area.Top + 12.0, $top)
+  $monitor = Get-MenuMonitorInfo -Mode $MonitorMode
+  $metrics = Get-MenuLayoutMetrics -WorkArea $monitor.WorkArea -BaseWidth $script:baseMenuWidth -NormalBaseHeight $script:normalBaseMenuHeight -CompactBaseHeight $script:compactBaseMenuHeight
+  $size = Apply-MenuLayoutMetrics -Metrics $metrics
+  $currentLeft = $null
+  $currentTop = $null
+  if ($PositionMode -eq 'Preserve' -and $window.IsVisible) {
+    $candidateLeft = [double]$window.Left
+    $candidateTop = [double]$window.Top
+    if (-not [double]::IsNaN($candidateLeft) -and -not [double]::IsInfinity($candidateLeft) -and -not [double]::IsNaN($candidateTop) -and -not [double]::IsInfinity($candidateTop)) {
+      $currentLeft = $candidateLeft
+      $currentTop = $candidateTop
+    }
+  }
+  if ($null -eq $currentLeft -or $null -eq $currentTop) { $PositionMode = 'BottomRight' }
+  $position = Get-MenuWindowPosition -WorkArea $monitor.WorkArea -WindowWidth ([double]$size.Width) -WindowHeight ([double]$size.Height) -EdgeMargin $script:MenuLayoutEdgeMargin -Mode $PositionMode -CurrentLeft $currentLeft -CurrentTop $currentTop
+  $script:finalLeft = [double]$position.Left
+  $script:finalTop = [double]$position.Top
+  $script:currentMonitorInfo = $monitor
+  $script:currentLayoutMetrics = $metrics
+  $script:currentWindowBounds = $position
 }
 
 function Refresh-MenuLayout {
+  param(
+    [ValidateSet('BottomRight', 'Preserve')][string]$PositionMode = 'Preserve',
+    [ValidateSet('Open', 'Current')][string]$MonitorMode = 'Current'
+  )
   if ($script:isClosing) { return }
-  Update-MenuScale
-  $window.UpdateLayout()
-  & $positionWindow
+  Update-MenuLayout -PositionMode $PositionMode -MonitorMode $MonitorMode
   Update-TickPositions
   if ($window.IsVisible) {
     $window.BeginAnimation([System.Windows.Window]::LeftProperty, $null)
@@ -596,7 +826,7 @@ function Refresh-MenuLayout {
 }
 
 function Request-MenuLayoutRefresh {
-  if ($script:isClosing) { return }
+  if ($script:isClosing -or -not $window.IsVisible -or -not $script:isOpen) { return }
   $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Render, [System.Action]{
     Refresh-MenuLayout
   }) | Out-Null
@@ -669,6 +899,7 @@ $wattSlider.Add_ValueChanged({
   if ($script:LoadingSettings) { return }
   # 移动滑块会放弃尚未确认的自定义输入。
   $customPanel.Visibility = 'Collapsed'
+  Request-MenuLayoutRefresh
   $script:selectedWatts = [double]$wattSlider.Value
   $script:customMode = $false
   $customWatts.Text = Format-Watts $script:selectedWatts
@@ -704,6 +935,7 @@ function Confirm-CustomWatts {
   if (-not (ConvertTo-CustomWatts -Text $customWatts.Text -Value ([ref]$parsedValue) -Reason ([ref]$reason))) {
     $customError.Text = if ([string]::IsNullOrWhiteSpace($reason)) { Get-WattsFormatHint } else { $reason }
     $customError.Visibility = 'Visible'
+    Request-MenuLayoutRefresh
     [void][System.Windows.Input.Keyboard]::Focus($customWatts)
     $customWatts.SelectAll()
     return $false
@@ -711,6 +943,7 @@ function Confirm-CustomWatts {
   $script:selectedWatts = $parsedValue
   $script:customMode = $true
   $customPanel.Visibility = 'Collapsed'
+  Request-MenuLayoutRefresh
   $window.Activate()
   Update-Display
   return $true
@@ -719,25 +952,31 @@ function Confirm-CustomWatts {
 $customButton.Add_Click({
   if ($customPanel.Visibility -eq 'Visible') {
     $customPanel.Visibility = 'Collapsed'
+    Request-MenuLayoutRefresh
     return
   }
   $customWatts.Text = Format-Watts $script:selectedWatts
   $customError.Text = Get-WattsFormatHint
   $customError.Visibility = 'Collapsed'
   $customPanel.Visibility = 'Visible'
+  Request-MenuLayoutRefresh
   $window.Activate()
   $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Input, [System.Action]{
     if ($customPanel.Visibility -eq 'Visible') {
       [void]$customWatts.Focus()
       [void][System.Windows.Input.Keyboard]::Focus($customWatts)
       $customWatts.SelectAll()
+      try { $customPanel.BringIntoView() } catch { }
     }
   }) | Out-Null
 })
 $customWatts.Add_TextChanged({
   if ($customPanel.Visibility -ne 'Visible') { return }
   # 输入过程只编辑文本，不更新主界面功耗或待保存值；点击“确定”后才确认。
-  $customError.Visibility = 'Collapsed'
+  if ($customError.Visibility -ne 'Collapsed') {
+    $customError.Visibility = 'Collapsed'
+    Request-MenuLayoutRefresh
+  }
 })
 $customWatts.Add_PreviewTextInput({
   param($sender, $eventArgs)
@@ -759,12 +998,14 @@ $customWatts.AddHandler(
         $eventArgs.CancelCommand()
         $customError.Text = if ([string]::IsNullOrWhiteSpace($reason)) { Get-WattsFormatHint } else { $reason }
         $customError.Visibility = 'Visible'
+        Request-MenuLayoutRefresh
       }
     }
     catch {
       $eventArgs.CancelCommand()
       $customError.Text = Get-WattsFormatHint
       $customError.Visibility = 'Visible'
+      Request-MenuLayoutRefresh
     }
   }
 )
@@ -777,6 +1018,7 @@ $customWatts.Add_KeyDown({
   }
   elseif ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
     $customPanel.Visibility = 'Collapsed'
+    Request-MenuLayoutRefresh
     $eventArgs.Handled = $true
   }
 })
@@ -784,13 +1026,22 @@ $cancelButton.Add_Click({ Close-PowerMenu })
 $closeButton.Add_Click({ Close-PowerMenu })
 $headerGrid.Add_MouseLeftButtonDown({
   $customPanel.Visibility = 'Collapsed'
-  if ($_.LeftButton -eq [System.Windows.Input.MouseButtonState]::Pressed) { $window.DragMove() }
+  if ($_.LeftButton -eq [System.Windows.Input.MouseButtonState]::Pressed) {
+    $window.DragMove()
+    if ($window.IsVisible -and -not $script:isClosing) {
+      Refresh-MenuLayout -PositionMode Preserve -MonitorMode Current
+    }
+  }
+  else {
+    Request-MenuLayoutRefresh
+  }
 })
 $window.Add_KeyDown({
   param($sender, $eventArgs)
   if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
     if ($customPanel.Visibility -eq 'Visible') {
       $customPanel.Visibility = 'Collapsed'
+      Request-MenuLayoutRefresh
       $eventArgs.Handled = $true
     }
     else {
@@ -816,6 +1067,7 @@ $saveButton.Add_Click({
   if ($customPanel.Visibility -eq 'Visible') {
     $customError.Text = '请先点击“确定”应用输入。'
     $customError.Visibility = 'Visible'
+    Request-MenuLayoutRefresh
     return
   }
   try {
@@ -864,10 +1116,9 @@ function Start-OpenAnimation {
   $customPanel.Visibility = 'Collapsed'
   $window.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
   $window.BeginAnimation([System.Windows.Window]::LeftProperty, $null)
+  $window.BeginAnimation([System.Windows.Window]::TopProperty, $null)
   $window.Opacity = 0
-  Update-MenuScale
-  $window.UpdateLayout()
-  & $positionWindow
+  Update-MenuLayout -PositionMode BottomRight -MonitorMode Open
   Update-TickPositions
   $window.Left = $script:finalLeft + 24
   $window.Top = $script:finalTop
@@ -906,6 +1157,9 @@ $window.Add_IsVisibleChanged({
     Start-OpenAnimation
   }
 })
+$window.Add_SizeChanged({
+  Request-MenuLayoutRefresh
+})
 $wattSlider.Add_SizeChanged({ Update-TickPositions })
 Update-Display
 Update-ConfigStatusDisplay
@@ -935,23 +1189,99 @@ $window.Add_Closed({
 })
 
 if ($ValidateOnly) {
-  Update-MenuScale
-  $testArea = [System.Windows.SystemParameters]::WorkArea
-  $expectedScale = Get-FitMenuScale -AreaWidth $testArea.Width -AreaHeight $testArea.Height
-  if ([math]::Abs($menuScale.ScaleX - $expectedScale) -gt 0.001 -or [math]::Abs($menuScale.ScaleY - $expectedScale) -gt 0.001) {
-    throw '主菜单缩放与当前工作区不匹配。'
+  function Assert-SyntheticMenuLayout {
+    param(
+      [string]$Name,
+      [double]$Left,
+      [double]$Top,
+      [double]$Width,
+      [double]$Height,
+      [double]$DpiX,
+      [double]$DpiY,
+      [ValidateSet('Normal', 'Shrink', 'Compact')][string]$ExpectMode
+    )
+    $dip = New-MenuDipWorkArea -Left $Left -Top $Top -Width $Width -Height $Height -DpiX $DpiX -DpiY $DpiY
+    $metrics = Get-MenuLayoutMetrics -WorkArea $dip -BaseWidth $script:baseMenuWidth -NormalBaseHeight $script:normalBaseMenuHeight -CompactBaseHeight $script:compactBaseMenuHeight
+    if ($metrics.Scale -lt 0.699 -or $metrics.Scale -gt 0.851) { throw "$Name 缩放超出 70%–85% 范围。" }
+    if ($ExpectMode -eq 'Normal') {
+      if ($metrics.UseCompact) { throw "$Name 不应启用紧凑布局。" }
+      if ([math]::Abs($metrics.Scale - 0.85) -gt 0.001) { throw "$Name 未保持 85% 正常尺寸。" }
+    }
+    elseif ($ExpectMode -eq 'Shrink') {
+      if ($metrics.UseCompact) { throw "$Name 不应启用紧凑布局。" }
+      if ($metrics.Scale -ge 0.85 -or $metrics.Scale -le 0.70) { throw "$Name 没有在 70%–85% 之间自动缩小。" }
+    }
+    else {
+      if (-not $metrics.UseCompact) { throw "$Name 未启用紧凑布局。" }
+      if ([math]::Abs($metrics.Scale - 0.70) -gt 0.001) { throw "$Name 未固定到 70% 最小可读缩放。" }
+    }
+    $position = Get-MenuWindowPosition -WorkArea $dip -WindowWidth $metrics.WindowWidth -WindowHeight $metrics.WindowHeight -EdgeMargin $script:MenuLayoutEdgeMargin -Mode BottomRight
+    if (-not (Test-MenuRectWithinWorkArea -WorkArea $dip -Left $position.Left -Top $position.Top -Width $position.Width -Height $position.Height -EdgeMargin $script:MenuLayoutEdgeMargin)) {
+      throw "$Name 窗口未完整位于工作区四边内。"
+    }
+    if ([math]::Abs(($position.Left + $position.Width) - ($dip.Right - $script:MenuLayoutEdgeMargin)) -gt 0.01 -or
+        [math]::Abs(($position.Top + $position.Height) - ($dip.Bottom - $script:MenuLayoutEdgeMargin)) -gt 0.01) {
+      throw "$Name 未定位到工作区右下角安全边距内。"
+    }
+    return [pscustomobject]@{ Dip = $dip; Metrics = $metrics; Position = $position }
   }
-  if ([math]::Abs((Get-FitMenuScale -AreaWidth 1920 -AreaHeight 1080) - 0.85) -gt 0.001) {
-    throw '充足工作区下未保持最初尺寸的85%。'
+
+  $realMonitor = Get-MenuMonitorInfo -Mode 'Open'
+  if ($null -eq $realMonitor -or $null -eq $realMonitor.WorkArea) { throw '无法获取当前显示器工作区。' }
+  Update-MenuLayout -PositionMode 'BottomRight' -MonitorMode 'Open'
+  $realMetrics = $script:currentLayoutMetrics
+  if ($null -eq $realMetrics) { throw '未生成当前显示器布局计划。' }
+  if ([math]::Abs($menuScale.ScaleX - $realMetrics.Scale) -gt 0.001 -or [math]::Abs($menuScale.ScaleY - $realMetrics.Scale) -gt 0.001) {
+    throw '主菜单缩放与当前显示器工作区不匹配。'
   }
-  $smallAreaScale = Get-FitMenuScale -AreaWidth 480 -AreaHeight 360
-  if ($smallAreaScale -ge 0.85 -or $smallAreaScale -le 0) { throw '小工作区下没有自动缩小窗口。' }
-  $window.UpdateLayout()
-  & $positionWindow
-  if ($script:finalLeft -lt $testArea.Left -or $script:finalTop -lt $testArea.Top) {
-    throw '窗口位置超出当前工作区。'
+  if ($realMetrics.Scale -lt 0.699 -or $realMetrics.Scale -gt 0.851) { throw '主菜单缩放超出 70%–85% 范围。' }
+  $realBounds = $script:currentWindowBounds
+  if (-not (Test-MenuRectWithinWorkArea -WorkArea $realMonitor.WorkArea -Left $realBounds.Left -Top $realBounds.Top -Width $realBounds.Width -Height $realBounds.Height -EdgeMargin $script:MenuLayoutEdgeMargin)) {
+    throw '窗口位置超出当前显示器工作区四边。'
   }
   if ($customWatts.Width -ne 52) { throw '自定义功耗输入框宽度不是52。' }
+  if ($menuScroll.Content -ne $rootBorder) { throw '主面板未置于滚动容器中。' }
+  if ($menuScroll.VerticalScrollBarVisibility -ne [System.Windows.Controls.ScrollBarVisibility]::Auto -or
+      $menuScroll.HorizontalScrollBarVisibility -ne [System.Windows.Controls.ScrollBarVisibility]::Auto) {
+    throw '滚动容器未设置为按需显示滚动条。'
+  }
+  if ([System.Windows.Controls.Grid]::GetRow($customPanel) -ne 4 -or $customPanel.Margin.Top -lt 0 -or $customPanel.Margin.Left -lt 0) {
+    throw '自定义功耗面板仍在悬浮负边距布局中。'
+  }
+
+  $scenario1080 = Assert-SyntheticMenuLayout -Name '1080p 100%' -Left 0 -Top 0 -Width 1920 -Height 1040 -DpiX 96 -DpiY 96 -ExpectMode Normal
+  $scenario4k = Assert-SyntheticMenuLayout -Name '4K 150%' -Left 0 -Top 0 -Width 3840 -Height 2080 -DpiX 144 -DpiY 144 -ExpectMode Normal
+  if ([math]::Abs($scenario4k.Dip.Width - 2560.0) -gt 0.01) { throw '4K 150% DPI 工作区换算不正确。' }
+  $scenarioNegative = Assert-SyntheticMenuLayout -Name '左侧副屏 125%' -Left -1920 -Top 0 -Width 1920 -Height 1040 -DpiX 120 -DpiY 120 -ExpectMode Normal
+  if ($scenarioNegative.Dip.Left -ge 0) { throw '负坐标副屏工作区未正确换算。' }
+  $null = Assert-SyntheticMenuLayout -Name '480x360 小工作区' -Left 0 -Top 0 -Width 480 -Height 360 -DpiX 96 -DpiY 96 -ExpectMode Shrink
+  $tiny = Assert-SyntheticMenuLayout -Name '320x240 极小工作区' -Left 0 -Top 0 -Width 320 -Height 240 -DpiX 96 -DpiY 96 -ExpectMode Compact
+  if (-not $tiny.Metrics.NeedsVerticalScroll) { throw '极小工作区未启用垂直滚动。' }
+  if ($tiny.Metrics.NeedsHorizontalScroll) { throw '320x240 工作区不应出现横向滚动。' }
+  $narrow = Assert-SyntheticMenuLayout -Name '260x600 极窄工作区' -Left 0 -Top 0 -Width 260 -Height 600 -DpiX 96 -DpiY 96 -ExpectMode Compact
+  if (-not $narrow.Metrics.NeedsHorizontalScroll) { throw '极窄工作区未启用横向滚动。' }
+  $preservePosition = Get-MenuWindowPosition -WorkArea $scenario1080.Dip -WindowWidth $scenario1080.Metrics.WindowWidth -WindowHeight $scenario1080.Metrics.WindowHeight -EdgeMargin $script:MenuLayoutEdgeMargin -Mode Preserve -CurrentLeft 5000 -CurrentTop -5000
+  if (-not (Test-MenuRectWithinWorkArea -WorkArea $scenario1080.Dip -Left $preservePosition.Left -Top $preservePosition.Top -Width $preservePosition.Width -Height $preservePosition.Height -EdgeMargin $script:MenuLayoutEdgeMargin)) {
+    throw '保留位置模式未按四边夹紧。'
+  }
+  if ([math]::Abs(($preservePosition.Left + $preservePosition.Width) - ($scenario1080.Dip.Right - $script:MenuLayoutEdgeMargin)) -gt 0.01 -or
+      [math]::Abs($preservePosition.Top - ($scenario1080.Dip.Top + $script:MenuLayoutEdgeMargin)) -gt 0.01) {
+    throw '保留位置模式夹紧结果不正确。'
+  }
+
+  $null = Apply-MenuLayoutMetrics -Metrics $tiny.Metrics
+  if (-not $script:compactLayoutActive) { throw '紧凑布局未实际启用。' }
+  if ([math]::Abs($window.MaxWidth - $tiny.Metrics.MaxWindowWidth) -gt 0.01 -or [math]::Abs($window.MaxHeight - $tiny.Metrics.MaxWindowHeight) -gt 0.01) {
+    throw '紧凑模式未限制窗口最大尺寸。'
+  }
+  $customPanel.Visibility = 'Visible'
+  $null = Apply-MenuLayoutMetrics -Metrics $tiny.Metrics
+  if ($customWatts.Width -ne 52) { throw '紧凑模式下自定义输入框宽度不是52。' }
+  if ($customPanel.Margin.Top -lt 0 -or $customPanel.Margin.Left -lt 0) { throw '紧凑模式下自定义面板出现负边距。' }
+  $customPanel.Visibility = 'Collapsed'
+  Update-MenuLayout -PositionMode 'BottomRight' -MonitorMode 'Open'
+  if ($script:compactLayoutActive -and -not $script:currentLayoutMetrics.UseCompact) { throw '恢复常规布局时紧凑模式未关闭。' }
+
   if ($runtimeText.TextWrapping -ne [System.Windows.TextWrapping]::Wrap) { throw '运行状态说明未启用自动换行。' }
   $abnormalRuntimeText = Get-RuntimeStatusText -State ([pscustomobject]@{ TargetWatts = 15.5; CurrentMax = 60; DataQuality = 'PluggedNoDischarge'; DataQualitySuffix = '插电中，无放电数据' })
   if ($abnormalRuntimeText -ne '当前目标 15.5 W · CPU 上限 60% · 插电中，无放电数据') { throw '异常传感器后缀未正确拼接到运行状态文案。' }
@@ -1072,7 +1402,7 @@ if ($ValidateOnly) {
 
   $customPanel.Visibility = 'Collapsed'
   $window.Close()
-  Write-Output '验证通过：主菜单85%，输入框宽52，输入时不更新功耗，19.5W确认后可正确保存，统一瓦数校验会拦截非法、超范围及超小数位输入。'
+  Write-Output '验证通过：多显示器和DPI适配（85%正常尺寸、70%最小缩放、紧凑布局与按需滚动、四边定位夹紧），输入框宽52，输入时不更新功耗，19.5W确认后可正确保存，统一瓦数校验会拦截非法、超范围及超小数位输入。'
   exit 0
 }
 if ($TrayHost) {
