@@ -1,17 +1,6 @@
 ﻿# UiLauncher.ps1
 # 托盘和调节界面必须以普通用户权限启动；管理员 worker 不得直接回退为启动管理员界面。
 
-function Test-ProcessElevated {
-  try {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-  }
-  catch {
-    return $false
-  }
-}
-
 function Get-UserUiLaunchCandidates {
   return @('Explorer', 'ScheduledTask')
 }

@@ -113,7 +113,7 @@ try {
   Assert-True ($batterySource.Contains(". (Join-Path `$PSScriptRoot 'UiLauncher.ps1')")) 'worker 脚本加载界面启动模块'
   Assert-True ($batterySource.Contains('Start-UserUiProcess -LauncherPath $UiHostLauncherPath')) 'worker 托盘入口使用统一普通权限启动 helper'
   Assert-True (-not $batterySource.Contains('Start-Process -FilePath "$env:SystemRoot\System32\wscript.exe"')) 'worker 脚本不再保留直接 wscript 管理员回退'
-  Assert-True ($uiSource.Contains('-not $StatusProbe -and -not $TrayMenuProbe -and (Test-ProcessElevated)')) '界面入口检测管理员权限并避免重复重拉'
+  Assert-True ($uiSource.Contains('-not $StatusProbe -and -not $TrayMenuProbe -and (Test-PowerSavingPlanProcessElevated)')) '界面入口检测管理员权限并避免重复重拉'
   Assert-True ($uiSource.Contains('Start-UserUiProcess -LauncherPath $deElevatedLauncher')) '管理员启动界面时通过普通权限 helper 重拉'
   Assert-True ($launchSource.Contains('$definition.Principal.RunLevel = 0')) '任务计划回退明确使用最低权限'
   Assert-True ($launchSource.Contains('$definition.Principal.LogonType = 3')) '任务计划回退使用当前用户交互式令牌'
@@ -144,7 +144,6 @@ try {
   # 4. 把 VBS 复制到含中文和空格的临时路径，用桩脚本验证实际解析到同目录
   $stubScript = @'
 param(
-  [string]$ProtocolUri,
   [switch]$ValidateOnly,
   [switch]$TrayHost,
   [switch]$ShowRequest,

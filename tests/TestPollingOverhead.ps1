@@ -1,6 +1,6 @@
 ﻿# 测试轮询开销.ps1
 # 使用临时目录和模拟 powercfg，验证心跳节流、状态文件去重、活动方案检查节流、
-# 目标计算缓存、状态文本去重和轻量 CPU 上限更新。
+# 状态文本去重和轻量 CPU 上限更新。
 # 不触碰正式状态、日志和真实电源方案。
 
 $ErrorActionPreference = 'Stop'
@@ -109,23 +109,7 @@ try {
   $tempFiles = @(Get-ChildItem -LiteralPath $tempDir -Filter 'state.json.tmp.*' -Force -ErrorAction SilentlyContinue)
   Assert-Equal $tempFiles.Count 0 '状态写入后没有临时文件残留'
 
-  # 2. 目标计算按输入缓存复用
-  $cache = @{}
-  $reading = [pscustomobject]@{ DischargeWatts = 12.3; RemainingWh = 40.0; ChargePercent = 50; CpuLoad = 30 }
-  $cachedValue = Get-CachedDynamicTarget -Cache $cache -Reading $reading -Cap 18.0 -AutoAdjust $true
-  $directValue = Get-DynamicTarget -ChargePercent 50 -CpuLoad 30 -Cap 18.0 -AutoAdjust $true
-  Assert-Equal $cachedValue $directValue '缓存目标值与直接计算结果一致'
-  Assert-True $cache.ContainsKey('Key') '目标缓存应记录输入组合键'
-  $cache['Value'] = 99.5
-  $sameInputValue = Get-CachedDynamicTarget -Cache $cache -Reading $reading -Cap 18.0 -AutoAdjust $true
-  Assert-Equal $sameInputValue 99.5 '输入未变化时应直接复用缓存值'
-  $reading.CpuLoad = 80
-  $newInputValue = Get-CachedDynamicTarget -Cache $cache -Reading $reading -Cap 18.0 -AutoAdjust $true
-  $directNewValue = Get-DynamicTarget -ChargePercent 50 -CpuLoad 80 -Cap 18.0 -AutoAdjust $true
-  Assert-Equal $newInputValue $directNewValue '输入变化后应重新计算目标值'
-  Assert-Equal $newInputValue 18 '高负载下的目标值应等于软上限'
-
-  # 3. 活动方案检查按 30 秒节流，配置变化时强制检查
+  # 2. 活动方案检查按 30 秒节流，配置变化时强制检查
   $checkTime = [DateTime]::UtcNow
   Assert-True (-not (Test-SchemeCheckDue -NowUtc $checkTime -LastCheckUtc $checkTime -IntervalSeconds 30)) '同一时刻不应重复检查活动方案'
   Assert-True (-not (Test-SchemeCheckDue -NowUtc $checkTime.AddSeconds(29) -LastCheckUtc $checkTime -IntervalSeconds 30)) '未满 30 秒不应检查活动方案'
@@ -133,7 +117,7 @@ try {
   Assert-True (Test-SchemeCheckDue -NowUtc $checkTime.AddSeconds(1) -LastCheckUtc $checkTime -Force -IntervalSeconds 30) '配置变化应强制检查活动方案'
   Assert-True (Test-SchemeCheckDue -NowUtc $checkTime -LastCheckUtc ([DateTime]::MinValue) -IntervalSeconds 30) '首次检查应执行'
 
-  # 4. 状态文本内容不变时不重写，变化时重写，空闲状态会清理缓存
+  # 3. 状态文本内容不变时不重写，变化时重写，空闲状态会清理缓存
   $statusReading = [pscustomobject]@{ DischargeWatts = 12.3; RemainingWh = 40.0; ChargePercent = 66; CpuLoad = 35 }
   $wrote = Write-RunningStatus -Reading $statusReading -AverageWatts 12.3 -TargetWatts 15.5 -Cap 18 -AutoAdjust $true -CurrentMax 45
   Assert-True $wrote '首次运行状态文本应写入'
@@ -161,7 +145,7 @@ try {
   $tempFiles = @(Get-ChildItem -LiteralPath $LogDir -Filter 'current-status.txt.tmp.*' -Force -ErrorAction SilentlyContinue)
   Assert-Equal $tempFiles.Count 0 '状态文本写入后没有临时文件残留'
 
-  # 5. 轻量 CPU 上限更新只写 AC/DC 的 PROCTHROTTLEMAX 两项，不重写其他项或 setactive
+  # 4. 轻量 CPU 上限更新只写 AC/DC 的 PROCTHROTTLEMAX 两项，不重写其他项或 setactive
   $script:powercfgCalls = New-Object 'System.Collections.Generic.List[string]'
   $script:powercfgFail = $false
   $hadPowercfgFunction = Test-Path Function:\powercfg
@@ -199,4 +183,4 @@ finally {
 if ($script:testFailures.Count -gt 0) {
   throw ("轮询开销测试失败：" + ($script:testFailures -join '；'))
 }
-Write-Output '轮询开销测试全部通过：状态心跳节流与内容写入、目标缓存复用、活动方案检查节流、状态文本去重和轻量 powercfg 更新正常。'
+Write-Output '轮询开销测试全部通过：状态心跳节流与内容写入、活动方案检查节流、状态文本去重和轻量 powercfg 更新正常。'

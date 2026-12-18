@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "1.0.1"
+  #define AppVersion "1.0.2"
 #endif
 #ifndef SourceDir
   #define SourceDir "stage\app"
@@ -139,7 +139,7 @@ begin
   PowerShellExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
 
   Params := '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ' +
-    QuoteArg(AppDir + '\Install.ps1') + ' -SkipProjectShortcut';
+    QuoteArg(AppDir + '\Install.ps1');
   if WizardIsTaskSelected('desktopicon') then
     Params := Params + ' -DesktopShortcut';
   if (not Exec(PowerShellExe, Params, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then

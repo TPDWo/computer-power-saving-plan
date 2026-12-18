@@ -5,7 +5,6 @@
 
 . (Join-Path $PSScriptRoot 'PathConfig.ps1')
 
-$script:PowerSavingProductName = 'PowerSavingPlan'
 $script:PowerSavingProtocolScheme = 'powersavingplan'
 $script:PowerSavingProtocolDescription = 'URL:PowerSavingPlan'
 $script:PowerSavingShortcutName = 'PowerSavingPlan.lnk'
@@ -112,9 +111,6 @@ function Get-PowerSavingInstallPaths {
   return [pscustomobject]@{
     ProjectRoot = $root
     DataRoot = $dataPaths.DataRoot
-    LauncherPath = Join-Path $root 'OpenPowerControl.vbs'
-    TrayLauncherPath = Join-Path $root 'StartPowerTray.vbs'
-    IconPath = Join-Path $root 'PowerSavingIcon.ico'
     StartMenuShortcutPath = Join-Path $StartMenuDirectory $script:PowerSavingShortcutName
     DesktopShortcutPath = Join-Path $DesktopDirectory $script:PowerSavingShortcutName
     ProtocolRegistryPath = $ProtocolRegistryPath
@@ -400,8 +396,7 @@ function Invoke-PowerSavingIntegration {
     [string]$ProtocolRegistryPath,
     [string]$WScriptPath,
     [string]$DataRoot = '',
-    [switch]$DesktopShortcut,
-    [switch]$SkipProjectShortcut
+    [switch]$DesktopShortcut
   )
   $paths = Get-PowerSavingInstallPaths -ProjectRoot $ProjectRoot -StartMenuDirectory $StartMenuDirectory -DesktopDirectory $DesktopDirectory -ProtocolRegistryPath $ProtocolRegistryPath -WScriptPath $WScriptPath -DataRoot $DataRoot
   Assert-PowerSavingProjectFiles -ProjectRoot $paths.ProjectRoot
@@ -418,7 +413,6 @@ function Invoke-PowerSavingIntegration {
     ProjectRoot = $paths.ProjectRoot
     DataRoot = $paths.DataRoot
     DesktopShortcutRequested = [bool]$DesktopShortcut
-    ProjectShortcutSkipped = [bool]$SkipProjectShortcut
     Shortcuts = $shortcutResults.ToArray()
     Protocol = $protocolResult
   }
@@ -494,7 +488,6 @@ function Write-PowerSavingIntegrationSummary {
   $label = '安装'
   if ($Result.Mode -eq 'Repair') { $label = '修复' }
   Write-Output ($label + '完成：当前程序 ' + $Result.ProjectRoot)
-  if ($Result.ProjectShortcutSkipped) { Write-Output '已按参数跳过程序目录内的快捷方式。' }
   foreach ($shortcut in $Result.Shortcuts) {
     switch ($shortcut.Action) {
       'Created' { Write-Output ('已创建快捷方式：' + $shortcut.Path) }

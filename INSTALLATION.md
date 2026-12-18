@@ -8,16 +8,16 @@
 - `Repair.ps1`：修复入口，与安装使用同一套幂等逻辑，适合修复快捷方式、协议或迁移程序目录后重建入口。
 - `Uninstall.ps1`：移除指向当前程序副本的快捷方式和协议注册，不删除程序文件、用户配置或日志，也不修改电源方案。
 - `InstallMaintenance.ps1`：以上三个入口共用的实现模块，日常无需直接运行。
-- `ImportLegacyData.ps1`：从旧程序目录导入功耗设置、联动设置、控制算法记忆和日志；不导入运行状态、事务、请求标记或通知队列。
+- `ImportLegacyData.ps1`：从旧程序目录导入功耗设置、控制算法记忆和日志；不导入运行状态、事务、请求标记或通知队列。
 - `PathConfig.ps1`：统一解析程序目录与用户数据目录；本地测试可通过环境变量 `POWER_SAVING_PLAN_DATA_ROOT` 指向绝对路径，提权进程会忽略该覆盖。
 
 ## 安装版
 
-运行 `PowerSavingPlan-Setup-1.0.1.exe`。安装程序会：
+运行 `PowerSavingPlan-Setup-1.0.2.exe`。安装程序会：
 
 1. 在复制文件前检查 `%LocalAppData%\PowerSavingPlan\state.json` 和 `power-plan-transaction.json`；存在时阻止安装并提示先执行 `PowerSavingPlan.exe -Off`。
 2. 清理 `{app}` 程序目录中的旧程序文件（不触碰用户数据目录），把白名单文件安装到 `C:\Program Files\PowerSavingPlan`。
-3. 以原用户身份运行 `Install.ps1 -SkipProjectShortcut`，创建当前用户开始菜单快捷方式 `PowerSavingPlan.lnk` 并注册协议 `powersavingplan`。
+3. 以原用户身份运行 `Install.ps1`，创建当前用户开始菜单快捷方式 `PowerSavingPlan.lnk` 并注册协议 `powersavingplan`。
 4. 如安装向导中填写了旧版程序目录（或命令行传入 `/IMPORTFROM="<旧目录>"`），调用 `ImportLegacyData.ps1` 导入尚不存在的稳定配置与日志。
 5. 在“设置 → 应用 → 已安装的应用”中注册卸载入口。
 
@@ -34,7 +34,7 @@
 %LocalAppData%\PowerSavingPlan
 ```
 
-文件包括 `settings.json`、`linkage-settings.json`、`control-memory.json`、`state.json`、`power-plan-transaction.json`、请求标记、`logs\power-saving.log`、`logs\current-status.txt`、`logs\sensor-samples.csv` 和 `notification-queue\`。程序目录只保留脚本、图标、说明文档和 `PowerSavingPlan.exe`，不写入配置、日志或状态。
+文件包括 `settings.json`、`control-memory.json`、`state.json`、`power-plan-transaction.json`、请求标记、`logs\power-saving.log`、`logs\current-status.txt`、`logs\sensor-samples.csv` 和 `notification-queue\`。程序目录只保留脚本、图标、说明文档和 `PowerSavingPlan.exe`，不写入配置、日志或状态。
 
 快捷方式与协议命令优先指向 `PowerSavingPlan.exe`；如果程序目录中没有该可执行文件（例如从源码目录直接运行脚本），则回退指向同目录的 `OpenPowerControl.vbs`。两个 VBS 启动器保持 UTF-16 LE BOM + CRLF，通过 `WScript.ScriptFullName` 定位同目录的 `PowerControlUi.ps1`。
 
@@ -46,7 +46,7 @@
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Install.ps1"
 ```
 
-需要桌面快捷方式时增加 `-DesktopShortcut`；安装程序调用时带有 `-SkipProjectShortcut`（当前版本不再在程序目录创建快捷方式，该参数保留用于兼容安装器调用）：
+需要桌面快捷方式时增加 `-DesktopShortcut`：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Repair.ps1" -DesktopShortcut
@@ -62,7 +62,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Repair.ps1" -DesktopS
 
 ## 便携版
 
-`PowerSavingPlan-Portable-1.0.1.zip` 解压到任意目录后直接使用，不写注册表、不创建快捷方式、不注册协议、不写卸载项。数据仍写入 `%LocalAppData%\PowerSavingPlan`。
+`PowerSavingPlan-Portable-1.0.2.zip` 解压到任意目录后直接使用，不写注册表、不创建快捷方式、不注册协议、不写卸载项。数据仍写入 `%LocalAppData%\PowerSavingPlan`。
 
 已知限制：
 
@@ -81,7 +81,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\ImportLegacyData.ps1"
 | 旧文件 | 新目标 |
 | --- | --- |
 | `功耗设置.json` | `settings.json` |
-| `联动设置.json` | `linkage-settings.json` |
 | `控制算法记忆.json` | `control-memory.json` |
 | `日志\省电日志.txt` | `logs\power-saving.log` |
 | `日志\省电日志_旧.txt` | `logs\power-saving.old.log` |
@@ -92,7 +91,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\ImportLegacyData.ps1"
 
 - 目标文件已存在时跳过，不覆盖新版本配置。
 - 旧配置先通过统一校验；无效文件跳过并报告原因，不影响其他有效文件导入。
-- 不导入 `state.json`、`power-plan-transaction.json`、停止/重联动/显示请求、界面就绪标记、状态文本或通知队列。
+- 不导入 `state.json`、`power-plan-transaction.json`、停止/显示请求、界面就绪标记、状态文本或通知队列。
 
 ## 卸载
 

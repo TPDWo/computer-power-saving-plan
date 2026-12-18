@@ -1,5 +1,5 @@
 ﻿# ImportLegacyData.ps1
-# 将旧便携目录中的稳定用户数据（功耗设置、联动设置、控制算法记忆和日志）复制到新的用户数据目录。
+# 将旧便携目录中的稳定用户数据（功耗设置、控制算法记忆和日志）复制到新的用户数据目录。
 # 只导入目标位置尚不存在的文件，不覆盖新版本已有配置；不导入运行状态、事务、请求标记或通知队列。
 
 [CmdletBinding()]
@@ -12,7 +12,6 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'PathConfig.ps1')
 . (Join-Path $PSScriptRoot 'AtomicFileWrite.ps1')
 . (Join-Path $PSScriptRoot 'SettingsValidation.ps1')
-. (Join-Path $PSScriptRoot 'LinkageMode.ps1')
 
 $legacy = Resolve-PowerSavingPlanPath -Path $LegacyRoot -Label '旧版数据目录'
 if (-not [System.IO.Directory]::Exists($legacy)) {
@@ -77,13 +76,6 @@ $powerValidator = {
   if (-not $parsed.Success) { return ('功耗设置无效：' + [string]$parsed.ErrorMessage) }
   return ''
 }
-$linkageValidator = {
-  param([string]$Path)
-  $parsed = Read-LinkageSettingsFile -Path $Path
-  if (-not $parsed.FileExists) { return '联动设置文件不存在' }
-  if (-not $parsed.Success) { return ('联动设置无效：' + [string]$parsed.ErrorMessage) }
-  return ''
-}
 $jsonValidator = {
   param([string]$Path)
   try {
@@ -98,7 +90,6 @@ $jsonValidator = {
 }
 
 [void]$results.Add((Import-LegacyDataFile -Name '功耗设置.json' -SourcePath (Join-Path $legacy '功耗设置.json') -DestinationPath $paths.SettingsPath -Validator $powerValidator))
-[void]$results.Add((Import-LegacyDataFile -Name '联动设置.json' -SourcePath (Join-Path $legacy '联动设置.json') -DestinationPath $paths.LinkageSettingsPath -Validator $linkageValidator))
 [void]$results.Add((Import-LegacyDataFile -Name '控制算法记忆.json' -SourcePath (Join-Path $legacy '控制算法记忆.json') -DestinationPath $paths.ControlMemoryPath -Validator $jsonValidator))
 
 $legacyLogDir = Join-Path $legacy '日志'

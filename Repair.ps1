@@ -1,12 +1,11 @@
 ﻿[CmdletBinding()]
 param(
   [switch]$DesktopShortcut,
-  [switch]$SkipProjectShortcut,
   [string]$DataRoot = ''
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'InstallMaintenance.ps1')
 
-$result = Invoke-PowerSavingIntegration -Mode 'Repair' -ProjectRoot $PSScriptRoot -DesktopShortcut:$DesktopShortcut -SkipProjectShortcut:$SkipProjectShortcut -DataRoot $DataRoot
+$result = Invoke-PowerSavingIntegration -Mode 'Repair' -ProjectRoot $PSScriptRoot -DesktopShortcut:$DesktopShortcut -DataRoot $DataRoot
 Write-PowerSavingIntegrationSummary -Result $result

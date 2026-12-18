@@ -4,7 +4,6 @@
 # 非提权进程可通过环境变量 POWER_SAVING_PLAN_DATA_ROOT 指向绝对路径，仅用于测试或开发隔离；
 # 提权进程忽略该环境变量，避免被低权限进程借 UAC 重定向管理员写入位置。
 
-$script:PowerSavingPlanDisplayName = 'PowerSavingPlan'
 $script:PowerSavingPlanFolderName = 'PowerSavingPlan'
 $script:PowerSavingPlanDataRootEnvVar = 'POWER_SAVING_PLAN_DATA_ROOT'
 
@@ -83,8 +82,6 @@ function Get-PowerSavingPlanPaths {
     ProgramRoot = $program
     DataRoot = $data
     SettingsPath = Join-Path $data 'settings.json'
-    LinkageSettingsPath = Join-Path $data 'linkage-settings.json'
-    LinkageRearmPath = Join-Path $data 'linkage-rearm.request'
     StatePath = Join-Path $data 'state.json'
     SignalPath = Join-Path $data 'show-power-window.request'
     ReadyPath = Join-Path $data 'ui-host.ready'
@@ -96,13 +93,9 @@ function Get-PowerSavingPlanPaths {
     OldLogPath = Join-Path $logDir 'power-saving.old.log'
     StatusPath = Join-Path $logDir 'current-status.txt'
     NotificationQueueDir = Join-Path $data 'notification-queue'
-    NotificationLogPath = Join-Path $logDir 'power-saving.log'
     LogoPath = Join-Path $program 'PowerSavingIcon.png'
     TrayIconPath = Join-Path $program 'PowerTrayIcon.ico'
-    AppIconPath = Join-Path $program 'PowerSavingIcon.ico'
-    UiLauncherPath = Join-Path $program 'OpenPowerControl.vbs'
     UiHostLauncherPath = Join-Path $program 'StartPowerTray.vbs'
-    ExecutablePath = Join-Path $program 'PowerSavingPlan.exe'
   }
 }
 

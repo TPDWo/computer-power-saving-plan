@@ -1,9 +1,8 @@
-﻿# PowerSavingWorker.ps1（纯手动 / 外部工具箱联动版）
+﻿# PowerSavingWorker.ps1（纯手动模式）
 # 仅通过命令开关：-On 启动，-Off 停止并恢复；不检测供电模式来自动启停。
 # -On  ：启动后台worker，关闭睿频，按电量、CPU负载和放电功率动态分配CPU资源。
 # -Off ：停止后台worker，恢复原电源方案并删除专用省电方案。
-# 运行模式由 linkage-settings.json 决定：Manual（默认纯手动）或 Toolbox（外部工具箱联动）。
-# 联动模式仅在启动/重联动后等待环境稳定，运行中外部切走方案时让出并退出，不自动重启。
+# 固定为纯手动控制：不等待环境稳定；其他程序切换电源方案时重新应用省电方案。
 # 通知中心提供“调整功耗”按钮；配置文件由右下角调节窗口写入，worker约5秒内读取。
 # 放电功率仅用于反馈调节；没有放电数据时保持当前CPU上限，不会自动退出。
 #
@@ -32,7 +31,6 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Notifications.ps1')
 . (Join-Path $PSScriptRoot 'SensorQuality.ps1')
 . (Join-Path $PSScriptRoot 'ControlAlgorithm.ps1')
-. (Join-Path $PSScriptRoot 'LinkageMode.ps1')
 . (Join-Path $PSScriptRoot 'UiLauncher.ps1')
 $AppPaths = Get-PowerSavingPlanPaths -ProgramRoot $PSScriptRoot
 $PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -43,11 +41,8 @@ $EppValue = 75
 $InitialMaxCpu = 60
 $MinimumMaxCpu = 20
 $MaximumMaxCpu = 90
-$MaximumTargetWatts = 18.0
-$MinimumTargetWatts = 12.0
+
 $SettingsPath = $AppPaths.SettingsPath
-$LinkageSettingsPath = $AppPaths.LinkageSettingsPath
-$LinkageRearmPath = $AppPaths.LinkageRearmPath
 $UiHostLauncherPath = $AppPaths.UiHostLauncherPath
 $TrayHostReadyPath = $AppPaths.ReadyPath
 $TrayHostScriptPath = Join-Path $PSScriptRoot 'PowerControlUi.ps1'
@@ -90,8 +85,6 @@ function Initialize-Files {
 
 $script:LastValidControlSettings = $null
 $script:LastSettingsError = ''
-$script:LastLinkageError = ''
-$script:LastLinkageMode = $script:LinkageModeManual
 
 function Copy-ControlSettings {
   param([object]$Settings)
@@ -173,48 +166,6 @@ function Read-ControlSettings {
     ErrorMessage = ''
     ErrorRevision = 0
   }
-}
-
-function Get-CurrentLinkageSettings {
-  $parsed = Read-LinkageSettingsFile -Path $LinkageSettingsPath
-  if (-not $parsed.Success) {
-    $errorMessage = '联动设置读取失败，已回退为纯手动：' + $parsed.ErrorMessage
-    if ($script:LastLinkageError -ne $errorMessage) {
-      Write-Log $errorMessage
-      $script:LastLinkageError = $errorMessage
-    }
-    $script:LastLinkageMode = $script:LinkageModeManual
-    return [pscustomobject]@{
-      Mode = $script:LinkageModeManual
-      ReadSucceeded = $false
-      FileExists = [bool]$parsed.FileExists
-      IsDefault = $false
-      ErrorMessage = $errorMessage
-    }
-  }
-  if (-not [string]::IsNullOrEmpty($script:LastLinkageError)) {
-    Write-Log '联动设置已恢复有效。'
-    $script:LastLinkageError = ''
-  }
-  $script:LastLinkageMode = [string]$parsed.Mode
-  return [pscustomobject]@{
-    Mode = [string]$parsed.Mode
-    ReadSucceeded = $true
-    FileExists = [bool]$parsed.FileExists
-    IsDefault = [bool]$parsed.IsDefault
-    ErrorMessage = ''
-  }
-}
-
-function Get-WorkerLinkageSnapshot {
-  param([AllowNull()][string]$ActiveSchemeGuid = $null)
-  $scheme = $ActiveSchemeGuid
-  if ($null -eq $scheme) { $scheme = Get-ActiveSchemeGuid }
-  $gpu = Get-GpuStateSignature
-  if ($null -eq $gpu) { $gpu = '' }
-  $display = Get-LinkageDisplaySignature
-  if ($null -eq $display) { $display = '' }
-  return New-LinkageEnvironmentSnapshot -ActiveSchemeGuid $scheme -GpuSignature $gpu -DisplaySignature $display
 }
 
 function Set-StateMemberValue {
@@ -322,17 +273,14 @@ function Initialize-TrayIcon {
   # 调节窗口只读写用户目录下的配置，不需要管理员权限。
   # worker 已提权，必须先通过桌面 Shell 或当前用户最低权限任务启动托盘；
   # 两种安全方式都失败时直接报错并回滚，绝不回退为从管理员进程启动 wscript.exe。
+  # 是否显示主界面由托盘宿主读取内部显示请求决定，不向 Explorer 或任务计划传递额外参数。
   $launchMethod = Start-UserUiProcess -LauncherPath $UiHostLauncherPath -ProjectRoot $PSScriptRoot -Description '预加载托盘界面'
   if ($launchMethod -eq 'ScheduledTask') {
     Write-Log '桌面 Shell 启动托盘失败，已通过当前用户最低权限任务计划启动托盘（未使用管理员权限）。'
   }
 }
 
-function Test-IsAdministrator {
-  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-  $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-  return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
+
 
 function Write-Log {
   param([string]$Message)
@@ -672,94 +620,6 @@ function Test-WorkerIdentityMatches {
   return ($health -eq 'RunningHealthy' -or $health -eq 'RunningStale' -or $health -eq 'Legacy')
 }
 
-function Get-NeutralTargetWatts {
-  param([double]$Cap = 18.0)
-  $floor = [math]::Min($MinimumTargetWatts, $Cap)
-  return [math]::Max($floor, [math]::Min($Cap, 15.5))
-}
-
-function Get-DynamicTarget {
-  param(
-    [AllowNull()][object]$ChargePercent,
-    [AllowNull()][object]$CpuLoad,
-    [double]$Cap = 18.0,
-    [bool]$AutoAdjust = $true,
-    [string]$DataQuality = 'Normal'
-  )
-  if (-not $AutoAdjust) { return $Cap }
-  if ([string]::IsNullOrWhiteSpace($DataQuality)) { $DataQuality = 'Normal' }
-  if ($DataQuality -ne 'Normal') { return Get-NeutralTargetWatts -Cap $Cap }
-  if ($null -eq $ChargePercent -or $null -eq $CpuLoad) { return Get-NeutralTargetWatts -Cap $Cap }
-  try {
-    $chargeValue = [double]$ChargePercent
-    $loadValue = [double]$CpuLoad
-  }
-  catch {
-    return Get-NeutralTargetWatts -Cap $Cap
-  }
-  if ([double]::IsNaN($chargeValue) -or [double]::IsInfinity($chargeValue) -or
-      [double]::IsNaN($loadValue) -or [double]::IsInfinity($loadValue)) {
-    return Get-NeutralTargetWatts -Cap $Cap
-  }
-
-  [double]$target = [math]::Min(16.5, $Cap)
-  if ($chargeValue -lt 15) {
-    $target = [math]::Min(12.0, $Cap)
-    if ($loadValue -ge 70) { $target = [math]::Min(13.0, $Cap) }
-  }
-  elseif ($chargeValue -lt 30) {
-    $target = [math]::Min(14.0, $Cap)
-    if ($loadValue -ge 70) { $target = [math]::Min(15.0, $Cap) }
-    elseif ($loadValue -le 20) { $target = [math]::Min(13.0, $Cap) }
-  }
-  elseif ($chargeValue -lt 60) {
-    $target = [math]::Min(15.5, $Cap)
-    if ($loadValue -ge 70) { $target = $Cap }
-    elseif ($loadValue -le 20) { $target = [math]::Min(14.5, $Cap) }
-  }
-  else {
-    if ($loadValue -ge 70) { $target = $Cap }
-    elseif ($loadValue -le 20) { $target = [math]::Min(15.5, $Cap) }
-  }
-  $floor = [math]::Min($MinimumTargetWatts, $Cap)
-  return [math]::Max($floor, [math]::Min($Cap, $target))
-}
-
-function Get-CachedDynamicTarget {
-  param(
-    [Parameter(Mandatory = $true)][hashtable]$Cache,
-    [Parameter(Mandatory = $true)][object]$Reading,
-    [double]$Cap = 18.0,
-    [bool]$AutoAdjust = $true
-  )
-  $inv = [System.Globalization.CultureInfo]::InvariantCulture
-  $quality = Get-SensorReadingDataQuality -Reading $Reading
-  $chargeKnown = Test-SensorReadingKnown -Reading $Reading -Name 'ChargePercent'
-  $loadKnown = Test-SensorReadingKnown -Reading $Reading -Name 'CpuLoad'
-  $chargeValue = Get-SensorReadingPropertyValue -Object $Reading -Name 'ChargePercent'
-  $loadValue = Get-SensorReadingPropertyValue -Object $Reading -Name 'CpuLoad'
-  $chargeKey = 'unknown'
-  $loadKey = 'unknown'
-  if ($chargeKnown -and $null -ne $chargeValue) {
-    try { $chargeKey = ([double]$chargeValue).ToString('0.##', $inv) } catch { $chargeKey = 'unknown' }
-  }
-  if ($loadKnown -and $null -ne $loadValue) {
-    try { $loadKey = ([double]$loadValue).ToString('0.##', $inv) } catch { $loadKey = 'unknown' }
-  }
-  $capText = ([double]$Cap).ToString('R', $inv)
-  $autoText = if ($AutoAdjust) { '1' } else { '0' }
-  $key = '{0}|{1}|{2}|{3}|{4}' -f $quality, $chargeKey, $loadKey, $capText, $autoText
-  if ($Cache.ContainsKey('Key') -and [string]$Cache['Key'] -eq $key) {
-    return [double]$Cache['Value']
-  }
-  $chargeArg = if ($chargeKnown) { $chargeValue } else { $null }
-  $loadArg = if ($loadKnown) { $loadValue } else { $null }
-  $value = Get-DynamicTarget -ChargePercent $chargeArg -CpuLoad $loadArg -Cap ([double]$Cap) -AutoAdjust ([bool]$AutoAdjust) -DataQuality $quality
-  $Cache['Key'] = $key
-  $Cache['Value'] = $value
-  return [double]$value
-}
-
 function Set-OptionalPowerValue {
   param(
     [string]$SchemeGuid,
@@ -893,10 +753,7 @@ function Write-RunningStatus {
     [bool]$AutoAdjust,
     [int]$CurrentMax,
     [int]$RecentSamples = -1,
-    [bool]$BasePowerExceedsLimit = $false,
-    [string]$LinkageMode = 'Manual',
-    [string]$LinkagePhase = 'Manual',
-    [string]$LinkageWaitReason = ''
+    [bool]$BasePowerExceedsLimit = $false
   )
   $inv = [System.Globalization.CultureInfo]::InvariantCulture
   $quality = Get-SensorReadingDataQuality -Reading $Reading
@@ -936,14 +793,6 @@ function Write-RunningStatus {
   $lines = New-Object 'System.Collections.Generic.List[string]'
   $lines.Add('状态：运行中')
   $lines.Add('控制：仅命令开关（无自动启停）')
-  $lines.Add("运行模式：$(Get-LinkageModeLabel -Mode $LinkageMode)")
-  if ($LinkagePhase -eq 'WaitingStable') {
-    $waitReasonText = if ([string]::IsNullOrWhiteSpace($LinkageWaitReason)) { '等待显卡、显示参数和电源方案稳定' } else { $LinkageWaitReason }
-    $lines.Add("联动状态：等待稳定（$waitReasonText）")
-  }
-  elseif ($LinkageMode -eq 'Toolbox' -and $LinkagePhase -eq 'Active') {
-    $lines.Add('联动状态：反馈控制中（外部切走方案时让出）')
-  }
   $lines.Add("自动调节：$modeText")
   $lines.Add("数据质量：$qualityText")
   $lines.Add("供电状态：$powerText（仅显示）")
@@ -1003,7 +852,7 @@ function Restore-PowerSaving {
   }
   if ($null -eq $transaction -and $null -eq $state) {
     Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $LinkageRearmPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $AppPaths.SignalPath -Force -ErrorAction SilentlyContinue
     try { Write-IdleStatus -Reason $Reason } catch { }
     return
   }
@@ -1091,7 +940,7 @@ function Restore-PowerSaving {
 
     Remove-Item -LiteralPath $TransactionPath -Force -ErrorAction Stop
     Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $LinkageRearmPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $AppPaths.SignalPath -Force -ErrorAction SilentlyContinue
     try { Write-IdleStatus -Reason $Reason } catch { }
     try { Write-Log "已恢复电源方案（事务 $($transaction.TransactionId)，第 $($transaction.Attempts) 次尝试）：$Reason" } catch { }
   }
@@ -1146,7 +995,7 @@ function Wait-ElevatedDisableResult {
 
 function Enable-PowerSaving {
   Initialize-Files
-  if (-not (Test-IsAdministrator)) {
+  if (-not (Test-PowerSavingPlanProcessElevated)) {
     Invoke-SelfElevation -Mode 'On'
     $state = Wait-ElevatedEnableResult
     Write-Output ("动态省电已手动启动，软上限" + $state.MaximumTargetWatts + "W；只有执行-Off才会停止。")
@@ -1170,20 +1019,10 @@ function Enable-PowerSaving {
     }
     $health = Get-WorkerHealth -State $state
     $workerMutexHeld = Test-NamedMutexHeld -Name $WorkerMutexName
-    $linkage = Get-CurrentLinkageSettings
 
     if ($health -eq 'RunningHealthy' -or $health -eq 'Legacy') {
-      if ($linkage.Mode -eq $script:LinkageModeToolbox) {
-        try {
-          Write-AtomicTextFile -Path $LinkageRearmPath -Content (([DateTime]::UtcNow).ToString('o'))
-        }
-        catch {
-          throw "无法写入重新联动请求，未重新开始等待：$($_.Exception.Message)"
-        }
-        Write-Log '收到手动-On命令：联动模式正在运行，已写入重新联动请求。'
-        Write-Output '工具箱联动正在运行，已请求重新等待环境稳定。'
-        return
-      }
+      # 手动重复执行 -On 时也要把已有托盘的主界面带到前台，不新建第二个托盘。
+      Write-AtomicTextFile -Path $AppPaths.SignalPath -Content 'show'
       Write-Output '动态省电已经在运行。'
       return
     }
@@ -1198,15 +1037,16 @@ function Enable-PowerSaving {
       Restore-PowerSaving -Reason '清理上次异常退出的事务'
     }
     Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $LinkageRearmPath -Force -ErrorAction SilentlyContinue
 
     $control = Read-ControlSettings
+    # 该请求只属于用户显式执行的 -On；看门狗恢复不创建它，因此不会无故弹窗。
+    Write-AtomicTextFile -Path $AppPaths.SignalPath -Content 'show'
     $arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Worker"
     $workerProcess = Start-Process -FilePath $PowerShellExe -WindowStyle Hidden -ArgumentList $arguments -PassThru
     if ($null -eq $workerProcess) {
       throw '无法启动后台worker进程。'
     }
-    Write-Log "收到手动-On命令，启动动态省电后台worker（不检测供电模式，运行模式=$(Get-LinkageModeLabel -Mode $linkage.Mode)），上限$($control.MaximumTargetWatts)W，自动调节=$($control.AutoAdjust)。"
+    Write-Log "收到手动-On命令，启动动态省电后台worker（不检测供电模式），上限$($control.MaximumTargetWatts)W，自动调节=$($control.AutoAdjust)。"
 
     $deadline = (Get-Date).AddSeconds($WorkerStartupTimeoutSeconds)
     $started = $false
@@ -1238,7 +1078,7 @@ function Enable-PowerSaving {
 
 function Disable-PowerSaving {
   Initialize-Files
-  if (-not (Test-IsAdministrator)) {
+  if (-not (Test-PowerSavingPlanProcessElevated)) {
     Invoke-SelfElevation -Mode 'Off'
     Wait-ElevatedDisableResult
     Write-Output '动态省电已关闭，已恢复原电源方案。'
@@ -1253,7 +1093,6 @@ function Disable-PowerSaving {
     if ($controlLock.Abandoned) {
       Write-Log '检测到上次控制命令异常退出留下的互斥锁，已接管。'
     }
-    Remove-Item -LiteralPath $LinkageRearmPath -Force -ErrorAction SilentlyContinue
 
     $stateFileExists = Test-Path -LiteralPath $StatePath
     $state = Read-State
@@ -1323,7 +1162,7 @@ function Disable-PowerSaving {
     }
     else {
       Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
-      Remove-Item -LiteralPath $LinkageRearmPath -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $AppPaths.SignalPath -Force -ErrorAction SilentlyContinue
       try { Write-IdleStatus -Reason '执行-Off关闭' } catch { }
     }
 
@@ -1339,7 +1178,7 @@ function Disable-PowerSaving {
 }
 
 function Start-Worker {
-  if (-not (Test-IsAdministrator)) { throw '后台worker需要管理员权限。' }
+  if (-not (Test-PowerSavingPlanProcessElevated)) { throw '后台worker需要管理员权限。' }
   Initialize-Files
   $workerLock = Enter-NamedMutex -Name $WorkerMutexName -TimeoutSeconds 0
   if ($null -eq $workerLock) {
@@ -1376,8 +1215,6 @@ function Start-Worker {
     $reading = Get-ManagedBatteryReading -SensorState $sensorState -Reading (Get-BatteryReading) -NowUtc ([DateTime]::UtcNow)
 
     $control = Read-ControlSettings
-    $linkage = Get-CurrentLinkageSettings
-    $linkageMode = [string]$linkage.Mode
     $cap = [double]$control.MaximumTargetWatts
     $autoAdjust = [bool]$control.AutoAdjust
     $algorithmState = New-ControlAlgorithmState
@@ -1429,20 +1266,6 @@ function Start-Worker {
       $initialErrorRevision = if ($control.ReadSucceeded) { 0 } else { [int]$control.ErrorRevision }
       $initialErrorAt = if ($control.ReadSucceeded) { '' } else { $nowUtcText }
 
-      $linkageNowUtc = [DateTime]::UtcNow
-      $linkagePhase = if ($linkageMode -eq $script:LinkageModeToolbox) { 'WaitingStable' } else { 'Manual' }
-      $linkageWaitState = $null
-      $linkageWaitReason = ''
-      $linkageQuietUntilUtc = ''
-      $linkageActiveSnapshotKey = ''
-      $startupNotificationSent = $false
-      if ($linkageMode -eq $script:LinkageModeToolbox) {
-        $linkageBaselineSnapshot = Get-WorkerLinkageSnapshot
-        $linkageWaitState = New-LinkageWaitState -Snapshot $linkageBaselineSnapshot -StartedUtc $linkageNowUtc -QuietSeconds $script:LinkageQuietSeconds -MaxWaitSeconds $script:LinkageMaxWaitSeconds
-        $linkageWaitReason = '启动后等待显卡、显示参数和电源方案稳定'
-        $linkageQuietUntilUtc = $linkageNowUtc.AddSeconds([double]$script:LinkageQuietSeconds).ToString('o')
-      }
-
       $state = [pscustomobject]@{
         OriginalSchemeGuid = $original
         SaverSchemeGuid = $saver
@@ -1450,12 +1273,6 @@ function Start-Worker {
         TargetWatts = $target
         MaximumTargetWatts = $cap
         AutoAdjust = $autoAdjust
-        LinkageMode = $linkageMode
-        AppliedLinkageMode = $linkageMode
-        LinkagePhase = $linkagePhase
-        LinkageQuietUntilUtc = $linkageQuietUntilUtc
-        LinkageWaitReason = $linkageWaitReason
-        LinkageTimeout = $false
         DataQuality = [string]$reading.DataQuality
         DataQualityText = [string]$reading.DataQualityText
         DataQualitySuffix = [string]$reading.DataQualitySuffix
@@ -1473,7 +1290,6 @@ function Start-Worker {
         StabilizeUntilUtc = ''
         DisturbanceReason = ''
         StartupCapReused = $startupCapReused
-        LastAlgorithmAction = 'Startup'
         AppliedConfigSchemaVersion = [int]$control.SchemaVersion
         AppliedConfigRevision = [int]$control.Revision
         ConfigAppliedAtUtc = $nowUtcText
@@ -1493,22 +1309,14 @@ function Start-Worker {
 
       Initialize-TrayIcon
       $trayLastLaunchUtc = [DateTime]::UtcNow
-      if ($linkageMode -eq $script:LinkageModeToolbox) {
-        Write-Log "动态省电已启动（运行模式=工具箱联动）：关闭睿频，EPP $EppValue，CPU初始上限 $initialCpuMax%，软上限$($cap)W，自动调节=$autoAdjust。先等待环境稳定再进入反馈控制。"
-      }
-      else {
-        Write-Log "动态省电已生效：关闭睿频，EPP $EppValue，CPU初始上限 $initialCpuMax%，软上限$($cap)W，自动调节=$autoAdjust。托盘调节入口已显示。"
-      }
+      Write-Log "动态省电已生效：关闭睿频，EPP $EppValue，CPU初始上限 $initialCpuMax%，软上限$($cap)W，自动调节=$autoAdjust。托盘调节入口已显示。"
       if ($startupCapReused) {
         Write-Log "复用最近稳定 CPU 上限 $initialCpuMax%（同软上限、目标相近且在 24 小时内）。"
       }
       if ($reading.DataQuality -ne 'Normal') {
         Write-Log "启动时传感器状态：$($reading.DataQualityText)，保持 CPU 上限 $initialCpuMax%。"
       }
-      if ($linkageMode -ne $script:LinkageModeToolbox) {
-        Send-NotificationRequest -Title '动态省电已开启' -Message "睿频已关闭，当前目标约 $($target.ToString('N1', [System.Globalization.CultureInfo]::InvariantCulture))W，软上限$($cap.ToString('0.#', [System.Globalization.CultureInfo]::InvariantCulture))W。" -QueueDir $NotificationQueueDir
-        $startupNotificationSent = $true
-      }
+      Send-NotificationRequest -Title '动态省电已开启' -Message "睿频已关闭，当前目标约 $($target.ToString('N1', [System.Globalization.CultureInfo]::InvariantCulture))W，软上限$($cap.ToString('0.#', [System.Globalization.CultureInfo]::InvariantCulture))W。" -QueueDir $NotificationQueueDir
     }
     catch {
       $setupError = $_.Exception.Message
@@ -1534,7 +1342,6 @@ function Start-Worker {
   $lastGpuSignature = Get-GpuStateSignature
   $lastTrayHealthCheckUtc = [DateTime]::MinValue
   $lastTrayRestartUtc = [DateTime]::MinValue
-  if ($null -eq $trayLastLaunchUtc) { $trayLastLaunchUtc = [DateTime]::UtcNow }
 
   try {
     while ($true) {
@@ -1576,66 +1383,6 @@ function Start-Worker {
         }
       }
 
-      $linkage = Get-CurrentLinkageSettings
-      $newLinkageMode = [string]$linkage.Mode
-      if ($newLinkageMode -ne $linkageMode) {
-        $oldLinkageMode = $linkageMode
-        $linkageMode = $newLinkageMode
-        $state.LinkageMode = $linkageMode
-        $state.AppliedLinkageMode = $linkageMode
-        $modeNowUtc = [DateTime]::UtcNow
-        if ($linkageMode -eq $script:LinkageModeToolbox) {
-          $modeSnapshot = Get-WorkerLinkageSnapshot
-          $linkageWaitState = New-LinkageWaitState -Snapshot $modeSnapshot -StartedUtc $modeNowUtc -QuietSeconds $script:LinkageQuietSeconds -MaxWaitSeconds $script:LinkageMaxWaitSeconds
-          $linkagePhase = 'WaitingStable'
-          $linkageWaitReason = '切换为工具箱联动，等待环境稳定'
-          $linkageQuietUntilUtc = $modeNowUtc.AddSeconds([double]$script:LinkageQuietSeconds).ToString('o')
-          $linkageActiveSnapshotKey = ''
-          $state.LinkageTimeout = $false
-          Reset-ControlDisturbance -State $algorithmState -Reason '切换为工具箱联动' -NowUtc $modeNowUtc -WaitSeconds 0
-          $recent.Clear()
-          $lastAdjust = Get-Date
-          $pendingStartupMemory = $null
-          $pendingStartupWaitStarted = $false
-          Write-Log "运行模式切换：$(Get-LinkageModeLabel -Mode $oldLinkageMode) → 工具箱联动，暂停反馈控制并等待环境稳定。"
-        }
-        else {
-          $linkagePhase = 'Manual'
-          $linkageWaitState = $null
-          $linkageWaitReason = ''
-          $linkageQuietUntilUtc = ''
-          $linkageActiveSnapshotKey = ''
-          $state.LinkageTimeout = $false
-          Reset-ControlDisturbance -State $algorithmState -Reason '切换为纯手动' -NowUtc $modeNowUtc -WaitSeconds $script:ControlStabilizeSeconds
-          $recent.Clear()
-          $lastAdjust = Get-Date
-          Write-Log "运行模式切换：$(Get-LinkageModeLabel -Mode $oldLinkageMode) → 纯手动，恢复原有手动规则并等待 $([int]$script:ControlStabilizeSeconds) 秒稳定。"
-        }
-      }
-
-      if (Test-Path -LiteralPath $LinkageRearmPath) {
-        Remove-Item -LiteralPath $LinkageRearmPath -Force -ErrorAction SilentlyContinue
-        if ($linkageMode -eq $script:LinkageModeToolbox) {
-          $rearmNowUtc = [DateTime]::UtcNow
-          $rearmSnapshot = Get-WorkerLinkageSnapshot
-          $linkageWaitState = New-LinkageWaitState -Snapshot $rearmSnapshot -StartedUtc $rearmNowUtc -QuietSeconds $script:LinkageQuietSeconds -MaxWaitSeconds $script:LinkageMaxWaitSeconds
-          $linkagePhase = 'WaitingStable'
-          $linkageWaitReason = '工具箱重新联动，等待环境稳定'
-          $linkageQuietUntilUtc = $rearmNowUtc.AddSeconds([double]$script:LinkageQuietSeconds).ToString('o')
-          $linkageActiveSnapshotKey = ''
-          $state.LinkageTimeout = $false
-          Reset-ControlDisturbance -State $algorithmState -Reason '工具箱重新联动' -NowUtc $rearmNowUtc -WaitSeconds 0
-          $recent.Clear()
-          $lastAdjust = Get-Date
-          $pendingStartupMemory = $null
-          $pendingStartupWaitStarted = $false
-          Write-Log "收到工具箱重新联动请求，重新进入环境稳定等待（静默 $([int]$script:LinkageQuietSeconds) 秒，最长 $([int]$script:LinkageMaxWaitSeconds) 秒）。"
-        }
-        else {
-          Write-Log '收到重新联动请求，但当前为纯手动模式，已忽略。'
-        }
-      }
-
       $control = Read-ControlSettings
       $nowUtc = [DateTime]::UtcNow
       $configUpdate = Update-WorkerConfigReceipt -State $state -Control $control -NowUtc $nowUtc
@@ -1655,108 +1402,30 @@ function Start-Worker {
         Write-Log "已确认配置修订号 $([int]$state.AppliedConfigRevision)（控制参数未变化）。"
       }
 
-      if (Test-LinkageWaitingState -Mode $linkageMode -Phase $linkagePhase) {
-        $linkageSnapshot = Get-WorkerLinkageSnapshot
-        $linkageDecision = Get-LinkageWaitDecision -WaitState $linkageWaitState -Snapshot $linkageSnapshot -NowUtc $nowUtc
-        if ([bool]$linkageDecision.Changed) {
-          Write-Log "联动等待：检测到电源方案、显卡或显示参数变化，重新计时 $([int]$script:LinkageQuietSeconds) 秒，暂不调整 CPU。"
-          Reset-ControlDisturbance -State $algorithmState -Reason '联动等待环境变化' -NowUtc $nowUtc -WaitSeconds 0
-          $recent.Clear()
-          $lastAdjust = Get-Date
-        }
-        $linkageQuietUntilUtc = [string]$linkageDecision.QuietUntilUtc
-        if ([bool]$linkageDecision.Settled -or [bool]$linkageDecision.TimedOut) {
-          $activeForLinkage = Get-ActiveSchemeGuid
-          if ($activeForLinkage -ne $state.SaverSchemeGuid) {
-            # 等待期间外部工具箱可能切换过电源方案；只在稳定窗口结束后重新应用一次省电方案。
-            Set-SaverCpu -SaverGuid $state.SaverSchemeGuid -MaxCpu ([int]$state.CurrentMax)
-          }
-          $linkagePhase = 'Active'
-          $linkageActiveSnapshotKey = [string]$linkageSnapshot.Key
-          $linkageWaitReason = ''
-          $linkageQuietUntilUtc = ''
-          $recent.Clear()
-          $lastAdjust = Get-Date
-          Reset-ControlDisturbance -State $algorithmState -Reason '联动环境稳定' -NowUtc $nowUtc -WaitSeconds 0
-          $lastGpuSignature = [string]$linkageSnapshot.GpuSignature
-          $lastSchemeCheckUtc = $nowUtc
-          if ([bool]$linkageDecision.TimedOut) {
-            $state.LinkageTimeout = $true
-            Write-Log "联动等待超时（$([int]$script:LinkageMaxWaitSeconds) 秒）：环境仍在变化，已按当前状态启动反馈控制。"
-          }
-          else {
-            $state.LinkageTimeout = $false
-            Write-Log "联动环境已连续 $([int]$script:LinkageQuietSeconds) 秒稳定，进入反馈控制。"
-          }
-          if (-not $startupNotificationSent) {
-            Send-NotificationRequest -Title '动态省电已开启' -Message "工具箱联动环境已稳定；睿频已关闭，当前目标约 $($target.ToString('N1', [System.Globalization.CultureInfo]::InvariantCulture))W，软上限$($cap.ToString('0.#', [System.Globalization.CultureInfo]::InvariantCulture))W。" -QueueDir $NotificationQueueDir
-            $startupNotificationSent = $true
-          }
-        }
-      }
-      elseif (Test-SchemeCheckDue -NowUtc $nowUtc -LastCheckUtc $lastSchemeCheckUtc -Force:$configUpdate.ControlChanged -IntervalSeconds $SchemeCheckSeconds) {
+      if (Test-SchemeCheckDue -NowUtc $nowUtc -LastCheckUtc $lastSchemeCheckUtc -Force:$configUpdate.ControlChanged -IntervalSeconds $SchemeCheckSeconds) {
         $lastSchemeCheckUtc = $nowUtc
         $active = Get-ActiveSchemeGuid
-        $schemeAction = Get-LinkageExternalSchemeAction -Mode $linkageMode -ActiveSchemeGuid $active -SaverSchemeGuid $state.SaverSchemeGuid
-        if ($schemeAction -eq 'Yield') {
-          Write-Log "工具箱联动：检测到活动电源方案已切换为外部方案（$active），主动让出控制并退出，不抢回方案。"
-          try {
-            Restore-PowerSaving -Reason '工具箱联动让出：外部程序切换电源方案'
-            try {
-              Send-NotificationRequest -Title '动态省电已让出控制' -Message '检测到外部电源方案切换，已保留外部方案并退出联动；需要时请重新执行 -On。' -QueueDir $NotificationQueueDir
-            }
-            catch { }
-            try { Write-Log '工具箱联动已让出并退出，等待下一次显式 -On。' } catch { }
-          }
-          catch {
-            try { Write-Log "联动让出时清理失败：$($_.Exception.Message)" } catch { }
-          }
-          break
-        }
-        if ($schemeAction -eq 'Reapply') {
-          # 纯手动模式：若工具箱/Fn+Q切走方案，重新应用省电方案，不修改原恢复方案。
+        $activeScheme = ([string]$active).Trim().ToLowerInvariant()
+        $saverScheme = ([string]$state.SaverSchemeGuid).Trim().ToLowerInvariant()
+        if ($activeScheme -ne $saverScheme) {
+          # 纯手动模式：若其他程序切换了电源方案，重新应用省电方案，不修改原恢复方案。
           Set-SaverCpu -SaverGuid $state.SaverSchemeGuid -MaxCpu ([int]$state.CurrentMax)
           Reset-ControlDisturbance -State $algorithmState -Reason '重新应用电源方案' -NowUtc ([DateTime]::UtcNow) -WaitSeconds $script:ControlStabilizeSeconds
           $recent.Clear()
           $lastAdjust = Get-Date
-          Write-Log "检测到工具箱或其他程序切换电源方案，已重新应用手动省电方案；已清空旧样本并等待 $([int]$script:ControlStabilizeSeconds) 秒稳定。"
+          Write-Log "检测到其他程序切换电源方案，已重新应用手动省电方案；已清空旧样本并等待 $([int]$script:ControlStabilizeSeconds) 秒稳定。"
         }
-        if ($linkageMode -eq $script:LinkageModeToolbox) {
-          $gpuSignature = Get-GpuStateSignature
-          if ($null -eq $gpuSignature) { $gpuSignature = '' }
-          $displaySignature = Get-LinkageDisplaySignature
-          if ($null -eq $displaySignature) { $displaySignature = '' }
-          $snapshotCheck = New-LinkageEnvironmentSnapshot -ActiveSchemeGuid $active -GpuSignature $gpuSignature -DisplaySignature $displaySignature
-          if ([string]::IsNullOrWhiteSpace($linkageActiveSnapshotKey)) {
-            $linkageActiveSnapshotKey = [string]$snapshotCheck.Key
+        $gpuSignature = Get-GpuStateSignature
+        if (-not [string]::IsNullOrWhiteSpace([string]$gpuSignature)) {
+          if ([string]::IsNullOrWhiteSpace([string]$lastGpuSignature)) {
+            $lastGpuSignature = [string]$gpuSignature
           }
-          elseif ([string]$snapshotCheck.Key -ne [string]$linkageActiveSnapshotKey) {
-            $linkageActiveSnapshotKey = [string]$snapshotCheck.Key
-            $linkageWaitState = New-LinkageWaitState -Snapshot $snapshotCheck -StartedUtc $nowUtc -QuietSeconds $script:LinkageQuietSeconds -MaxWaitSeconds $script:LinkageMaxWaitSeconds
-            $linkagePhase = 'WaitingStable'
-            $linkageWaitReason = '显卡或显示参数变化，等待稳定'
-            $linkageQuietUntilUtc = $nowUtc.AddSeconds([double]$script:LinkageQuietSeconds).ToString('o')
-            $state.LinkageTimeout = $false
-            Reset-ControlDisturbance -State $algorithmState -Reason '联动环境变化' -NowUtc $nowUtc -WaitSeconds 0
+          elseif ([string]$gpuSignature -ne [string]$lastGpuSignature) {
+            $lastGpuSignature = [string]$gpuSignature
+            Reset-ControlDisturbance -State $algorithmState -Reason '独显状态变化' -NowUtc ([DateTime]::UtcNow) -WaitSeconds $script:ControlStabilizeSeconds
             $recent.Clear()
             $lastAdjust = Get-Date
-            $lastGpuSignature = [string]$gpuSignature
-            Write-Log "联动模式：检测到显卡或显示参数变化，暂停反馈控制并等待 $([int]$script:LinkageQuietSeconds) 秒稳定（最长 $([int]$script:LinkageMaxWaitSeconds) 秒）。"
-          }
-        }
-        else {
-          $gpuSignature = Get-GpuStateSignature
-          if (-not [string]::IsNullOrWhiteSpace([string]$gpuSignature)) {
-            if ([string]::IsNullOrWhiteSpace([string]$lastGpuSignature)) {
-              $lastGpuSignature = [string]$gpuSignature
-            }
-            elseif ([string]$gpuSignature -ne [string]$lastGpuSignature) {
-              $lastGpuSignature = [string]$gpuSignature
-              Reset-ControlDisturbance -State $algorithmState -Reason '独显状态变化' -NowUtc ([DateTime]::UtcNow) -WaitSeconds $script:ControlStabilizeSeconds
-              $recent.Clear()
-              $lastAdjust = Get-Date
-              Write-Log "检测到独显状态变化，已清空旧样本并等待 $([int]$script:ControlStabilizeSeconds) 秒稳定。"
-            }
+            Write-Log "检测到独显状态变化，已清空旧样本并等待 $([int]$script:ControlStabilizeSeconds) 秒稳定。"
           }
         }
       }
@@ -1811,7 +1480,7 @@ function Start-Worker {
       $target = [double](Update-ControlTargetState -State $algorithmState -ChargePercent $chargeArg -CpuLoad $loadArg -Cap $cap -AutoAdjust $autoAdjust -DataQuality $quality)
 
       $now = Get-Date
-      if ($null -ne $pendingStartupMemory -and (Test-LinkageFeedbackAllowed -Mode $linkageMode -Phase $linkagePhase)) {
+      if ($null -ne $pendingStartupMemory) {
         if ($quality -ne 'Normal') {
           $pendingStartupWaitStarted = $false
         }
@@ -1852,7 +1521,7 @@ function Start-Worker {
         }
       }
 
-      $adjustDue = ((Test-LinkageFeedbackAllowed -Mode $linkageMode -Phase $linkagePhase) -and $quality -eq 'Normal' -and $recent.Count -ge 6 -and (($now - $lastAdjust).TotalSeconds -ge $AdjustSeconds))
+      $adjustDue = ($quality -eq 'Normal' -and $recent.Count -ge 6 -and (($now - $lastAdjust).TotalSeconds -ge $AdjustSeconds))
       $statusDue = ((($now - $lastStatus).TotalSeconds -ge $StatusRefreshSeconds))
 
       if ($configUpdate.ControlChanged -or $qualityChanged) {
@@ -1913,18 +1582,12 @@ function Start-Worker {
       $state.StabilizeUntilUtc = [string]$algorithmState.StabilizeUntilUtc
       $state.DisturbanceReason = [string]$algorithmState.DisturbanceReason
       $state.StartupCapReused = [bool]$algorithmState.StartupCapReused
-      $state.LastAlgorithmAction = [string]$algorithmState.LastAction
-      $state.LinkageMode = $linkageMode
-      $state.AppliedLinkageMode = $linkageMode
-      $state.LinkagePhase = $linkagePhase
-      $state.LinkageQuietUntilUtc = $linkageQuietUntilUtc
-      $state.LinkageWaitReason = $linkageWaitReason
 
       if ($statusDue) {
         $statusAverage = 0.0
         $statusSamples = $recent.Count
         if ($statusSamples -gt 0) { $statusAverage = ($recent | Measure-Object -Average).Average }
-        Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts ([double]$target) -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax) -RecentSamples $statusSamples -BasePowerExceedsLimit ([bool]$state.BasePowerExceedsLimit) -LinkageMode $linkageMode -LinkagePhase $linkagePhase -LinkageWaitReason $linkageWaitReason | Out-Null
+        Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts ([double]$target) -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax) -RecentSamples $statusSamples -BasePowerExceedsLimit ([bool]$state.BasePowerExceedsLimit) | Out-Null
         $lastStatus = $now
       }
 
@@ -1960,11 +1623,6 @@ function Start-Worker {
     }
   }
   finally {
-    if ($null -ne $script:TrayIcon) {
-      $script:TrayIcon.Visible = $false
-      $script:TrayIcon.Dispose()
-      $script:TrayIcon = $null
-    }
     Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
   }
   }

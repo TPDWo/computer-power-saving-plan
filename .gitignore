@@ -3,7 +3,6 @@ state.json
 power-plan-transaction.json
 control-memory.json
 stop-power-saving.request
-linkage-rearm.request
 ui-host.ready
 show-power-window.request
 notification-queue/
@@ -19,7 +18,6 @@ build/stage/
 build/dist/
 # 中文旧版运行数据与个人文件，避免再次误提交
 功耗设置.json
-联动设置.json
 运行状态.json
 电源方案事务.json
 日志/

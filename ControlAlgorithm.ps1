@@ -1,10 +1,9 @@
 ﻿# ControlAlgorithm.ps1
-# 第 9 项：目标滞回、快速降载/缓慢恢复、稳定 CPU 上限记忆、扰动等待和基础功耗超限判断。
+# 目标滞回、快速降载/缓慢恢复、稳定 CPU 上限记忆、扰动等待和基础功耗超限判断。
 # 约束：所选瓦数是控制目标/软上限，不是硬件功耗墙。
 
 $script:ControlMinCpu = 20
 $script:ControlMaxCpu = 90
-$script:ControlInitialCpu = 60
 $script:ControlStableCycles = 2
 $script:ControlRecoverConfirmCycles = 2
 $script:ControlStabilizeSeconds = 60
@@ -27,6 +26,12 @@ function ConvertTo-ControlFiniteDouble {
   catch {
     return $null
   }
+}
+
+function Get-NeutralTargetWatts {
+  param([double]$Cap = 18.0)
+  $floor = [math]::Min($script:ControlMinimumTargetWatts, $Cap)
+  return [math]::Max($floor, [math]::Min($Cap, 15.5))
 }
 
 function ConvertTo-ControlUtcTime {
@@ -65,7 +70,6 @@ function New-ControlAlgorithmState {
     LastActionReason = ''
     LastCpuBefore = 0
     LastCpuAfter = 0
-    LastTargetWatts = 0.0
     StartupCapReused = $false
   }
 }
@@ -127,15 +131,12 @@ function Update-ControlTargetState {
   if (-not $AutoAdjust) {
     $State.ChargeBand = ''
     $State.LoadBand = ''
-    $State.LastTargetWatts = [double]$Cap
     return [double]$Cap
   }
   if ($DataQuality -ne 'Normal') {
     $State.ChargeBand = ''
     $State.LoadBand = ''
-    $target = Get-NeutralTargetWatts -Cap $Cap
-    $State.LastTargetWatts = [double]$target
-    return [double]$target
+    return [double](Get-NeutralTargetWatts -Cap $Cap)
   }
 
   $charge = ConvertTo-ControlFiniteDouble -Value $ChargePercent
@@ -143,9 +144,7 @@ function Update-ControlTargetState {
   if ($null -eq $charge -or $null -eq $load) {
     $State.ChargeBand = ''
     $State.LoadBand = ''
-    $target = Get-NeutralTargetWatts -Cap $Cap
-    $State.LastTargetWatts = [double]$target
-    return [double]$target
+    return [double](Get-NeutralTargetWatts -Cap $Cap)
   }
 
   $chargeBand = [string]$State.ChargeBand
@@ -233,7 +232,6 @@ function Update-ControlTargetState {
 
   $State.ChargeBand = $chargeBand
   $State.LoadBand = $loadBand
-  $State.LastTargetWatts = [double]$target
   return [double]$target
 }
 
@@ -343,7 +341,7 @@ function Get-ControlAdjustmentDecision {
           $basePowerCleared = $true
         }
 
-        if ($atFloor -and ($AverageWatts -lt ($TargetWatts - 1.5)) -and $load -ge 55 -and $CurrentMax -lt $MaxCpu) {
+        if (($AverageWatts -lt ($TargetWatts - 1.5)) -and $load -ge 55 -and $CurrentMax -lt $MaxCpu) {
           $State.RecoveryStreak = [int]$State.RecoveryStreak + 1
           if ([int]$State.RecoveryStreak -ge $script:ControlRecoverConfirmCycles) {
             $newMax = [math]::Min($MaxCpu, $CurrentMax + 5)
@@ -356,19 +354,6 @@ function Get-ControlAdjustmentDecision {
               $State.BasePowerAverageWatts = $null
               $basePowerCleared = $true
             }
-          }
-          else {
-            $action = 'RecoveryPending'
-            $reason = '满足恢复条件，等待连续第 2 个周期确认'
-          }
-        }
-        elseif (-not $atFloor -and ($AverageWatts -lt ($TargetWatts - 1.5)) -and $load -ge 55 -and $CurrentMax -lt $MaxCpu) {
-          $State.RecoveryStreak = [int]$State.RecoveryStreak + 1
-          if ([int]$State.RecoveryStreak -ge $script:ControlRecoverConfirmCycles) {
-            $newMax = [math]::Min($MaxCpu, $CurrentMax + 5)
-            $action = 'Recover'
-            $reason = '连续 2 个周期低功耗且负载充足，上升 5 个百分点'
-            $State.RecoveryStreak = 0
           }
           else {
             $action = 'RecoveryPending'

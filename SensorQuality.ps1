@@ -115,11 +115,6 @@ function Get-RuntimeStatusText {
   if ($null -ne $basePowerFlag -and [bool]$basePowerFlag) {
     $suffixes.Add('基础功耗超限')
   }
-  $linkageMode = [string](Get-SensorReadingPropertyValue -Object $State -Name 'LinkageMode')
-  $linkagePhase = [string](Get-SensorReadingPropertyValue -Object $State -Name 'LinkagePhase')
-  if ($linkageMode -eq 'Toolbox' -and $linkagePhase -eq 'WaitingStable') {
-    $suffixes.Add('联动等待稳定')
-  }
   if ($suffixes.Count -eq 0) { return $base }
   return ($base + ' · ' + ($suffixes -join ' · '))
 }
@@ -400,12 +395,10 @@ function Get-BatteryReading {
 
   $chargeValue = $null
   $chargeKnown = $false
-  $chargeSource = ''
   if ($remainingKnown -and $allFullCapacitiesMatched -and $fullCapacityTotal -gt 0) {
     $percent = (($remainingSum * 1000.0) / $fullCapacityTotal) * 100.0
     $chargeValue = [math]::Round([math]::Max(0.0, [math]::Min(100.0, $percent)), 1)
     $chargeKnown = $true
-    $chargeSource = 'CapacityWeighted'
   }
   elseif ($infoOk) {
     $estimates = New-Object 'System.Collections.Generic.List[double]'
@@ -416,7 +409,6 @@ function Get-BatteryReading {
     if ($estimates.Count -gt 0) {
       $chargeValue = [math]::Round((($estimates | Measure-Object -Average).Average), 1)
       $chargeKnown = $true
-      $chargeSource = 'Win32_BatteryAverage'
     }
   }
 

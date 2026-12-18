@@ -9,6 +9,14 @@ $env:POWER_SAVING_PLAN_DATA_ROOT = $tempDir
 . (Join-Path $projectDir 'AtomicFileWrite.ps1')
 . (Join-Path $projectDir 'Notifications.ps1')
 
+# 测试专用：模拟托盘会话重启时重置 Toast 熔断状态。
+function Reset-NotificationCircuit {
+  $script:NotificationCircuitState.ToastOpen = $false
+  $script:NotificationCircuitState.ToastFailureLogged = $false
+  $script:NotificationCircuitState.ToastClearFailureLogged = $false
+  $script:NotificationCircuitState.BalloonFailureLogged = $false
+}
+
 $script:testFailures = New-Object 'System.Collections.Generic.List[string]'
 function Assert-True {
   param([bool]$Condition, [string]$Message)

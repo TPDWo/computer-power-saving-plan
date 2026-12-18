@@ -7,7 +7,7 @@
 
 [CmdletBinding()]
 param(
-  [string]$Version = '1.0.1',
+  [string]$Version = '1.0.2',
   [string]$IsccPath = '',
   [switch]$SkipStage
 )
@@ -39,7 +39,6 @@ $runtimeFiles = @(
   'SensorQuality.ps1',
   'ControlAlgorithm.ps1',
   'WindowLayout.ps1',
-  'LinkageMode.ps1',
   'UiLauncher.ps1',
   'PowerSavingWorker.ps1',
   'PowerControlUi.ps1',
@@ -57,7 +56,6 @@ $runtimeFiles = @(
 $documentationFiles = @(
   'README.md',
   'INSTALLATION.md',
-  'LLT_INTEGRATION.md',
   'LICENSE'
 )
 $expectedStagedNames = @('PowerSavingPlan.exe') + $runtimeFiles + $documentationFiles

@@ -7,7 +7,6 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $projectRoot 'PathConfig.ps1')
 . (Join-Path $projectRoot 'AtomicFileWrite.ps1')
 . (Join-Path $projectRoot 'SettingsValidation.ps1')
-. (Join-Path $projectRoot 'LinkageMode.ps1')
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('PowerSavingPlanPathTest_' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
@@ -60,7 +59,7 @@ try {
   Assert-Equal $defaultPaths.DataRoot $expectedDefault '默认数据目录位于当前用户 LocalAppData'
   Assert-Equal $defaultPaths.ProgramRoot $projectRoot '程序目录解析正确'
   Assert-Equal $defaultPaths.SettingsPath (Join-Path $expectedDefault 'settings.json') '配置路径为英文文件名'
-  Assert-Equal $defaultPaths.LinkageSettingsPath (Join-Path $expectedDefault 'linkage-settings.json') '联动配置路径为英文文件名'
+  Assert-True ($null -eq $defaultPaths.PSObject.Properties['LinkageSettingsPath']) '纯手动版本不再提供联动配置路径'
   Assert-Equal $defaultPaths.StatePath (Join-Path $expectedDefault 'state.json') '状态路径为英文文件名'
   Assert-Equal $defaultPaths.TransactionPath (Join-Path $expectedDefault 'power-plan-transaction.json') '事务路径为英文文件名'
   Assert-Equal $defaultPaths.LogDir (Join-Path $expectedDefault 'logs') '日志目录为英文名称'
@@ -68,8 +67,7 @@ try {
   Assert-Equal $defaultPaths.NotificationQueueDir (Join-Path $expectedDefault 'notification-queue') '通知队列目录为英文名称'
   Assert-Equal $defaultPaths.TrayIconPath (Join-Path $projectRoot 'PowerTrayIcon.ico') '托盘图标仍从程序目录读取'
   Assert-Equal $defaultPaths.LogoPath (Join-Path $projectRoot 'PowerSavingIcon.png') '通知图片仍从程序目录读取'
-  Assert-Equal $defaultPaths.AppIconPath (Join-Path $projectRoot 'PowerSavingIcon.ico') '应用图标仍从程序目录读取'
-  Assert-Equal $defaultPaths.ExecutablePath (Join-Path $projectRoot 'PowerSavingPlan.exe') '启动器路径从程序目录解析'
+  Assert-True ($null -eq $defaultPaths.PSObject.Properties['AppIconPath'] -and $null -eq $defaultPaths.PSObject.Properties['ExecutablePath'] -and $null -eq $defaultPaths.PSObject.Properties['NotificationLogPath']) '路径对象不再保留未使用的冗余字段'
 
   # 2. 非提权进程支持环境变量隔离，且只解析路径不创建目录；相对路径被拒绝
   $isolatedRoot = Join-Path $tempRoot '尚未创建的数据目录'
@@ -100,7 +98,6 @@ $workerPaths = [pscustomobject]@{
   LogDir = $LogDir
   StatePath = $StatePath
   TransactionPath = $TransactionPath
-  LinkageSettingsPath = $LinkageSettingsPath
   NotificationQueueDir = $NotificationQueueDir
   NotificationToastLogoPath = $NotificationToastLogoPath
   TrayIconPath = $AppPaths.TrayIconPath
@@ -140,7 +137,6 @@ $workerPaths | ConvertTo-Json -Compress
   $batterySource = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'PowerSavingWorker.ps1'), [System.Text.Encoding]::UTF8)
   $notifySource = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'Notifications.ps1'), [System.Text.Encoding]::UTF8)
   $installSource = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'InstallMaintenance.ps1'), [System.Text.Encoding]::UTF8)
-  $linkageSource = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'LinkageMode.ps1'), [System.Text.Encoding]::UTF8)
   $uiLaunchSource = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'UiLauncher.ps1'), [System.Text.Encoding]::UTF8)
   Assert-True ($uiSource.Contains('Text="PowerSavingPlan"')) '界面标题已更名为 PowerSavingPlan'
   Assert-True ($uiSource.Contains("HostTray.Text = 'PowerSavingPlan")) '托盘提示已更名为 PowerSavingPlan'
@@ -150,7 +146,7 @@ $workerPaths | ConvertTo-Json -Compress
   Assert-True ($installSource.Contains("PowerSavingProtocolScheme = 'powersavingplan'")) '安装模块声明新协议名'
   Assert-True ($installSource.Contains("PowerSavingProtocolDescription = 'URL:PowerSavingPlan'")) '安装模块协议显示说明已更新'
   Assert-True (-not $installSource.Contains('LegacyProtocol')) '安装模块不保留旧协议兼容逻辑'
-  Assert-True ($installSource.Contains("PowerSavingProductName = 'PowerSavingPlan'")) '安装模块产品名已更名'
+  Assert-True (-not $installSource.Contains('电池省电计划') -and -not $installSource.Contains('BatterySaver')) '安装模块不再包含旧产品名'
   Assert-True ($batterySource.Contains("ControlMutexName = 'Global\PowerSavingPlan.Control'")) 'worker 控制互斥锁已更名'
   Assert-True ($uiSource.Contains("TrayMutexName = 'Local\PowerSavingPlan.TrayHost'")) '托盘互斥锁已更名'
   Assert-True ($uiSource.Contains("UiMutexName = 'Local\PowerSavingPlan.UiWindow'")) '界面互斥锁已更名'
@@ -158,7 +154,7 @@ $workerPaths | ConvertTo-Json -Compress
 
   $productionScripts = @(
     'PathConfig.ps1', 'SettingsValidation.ps1', 'ProcessMutex.ps1', 'AtomicFileWrite.ps1', 'Notifications.ps1', 'SensorQuality.ps1',
-    'ControlAlgorithm.ps1', 'WindowLayout.ps1', 'LinkageMode.ps1', 'UiLauncher.ps1', 'PowerSavingWorker.ps1', 'PowerControlUi.ps1',
+    'ControlAlgorithm.ps1', 'WindowLayout.ps1', 'UiLauncher.ps1', 'PowerSavingWorker.ps1', 'PowerControlUi.ps1',
     'InstallMaintenance.ps1', 'Install.ps1', 'Repair.ps1', 'Uninstall.ps1', 'ImportLegacyData.ps1'
   )
   $traces = New-Object System.Collections.Generic.List[string]
@@ -186,7 +182,7 @@ $workerPaths | ConvertTo-Json -Compress
   $legacyLogDir = Join-Path $legacyRoot '日志'
   New-Item -ItemType Directory -Path $legacyLogDir -Force | Out-Null
   $null = Save-PowerSettingsFile -Path (Join-Path $legacyRoot '功耗设置.json') -MaximumTargetWatts 17.5 -AutoAdjust $false -IsCustom $true
-  $null = Save-LinkageSettingsFile -Path (Join-Path $legacyRoot '联动设置.json') -Mode 'Toolbox'
+  [System.IO.File]::WriteAllText((Join-Path $legacyRoot '联动设置.json'), '{"SchemaVersion":1,"Mode":"Toolbox"}', (New-Object System.Text.UTF8Encoding($true)))
   [System.IO.File]::WriteAllText((Join-Path $legacyRoot '控制算法记忆.json'), '{"Version":1,"Note":"legacy"}', (New-Object System.Text.UTF8Encoding($true)))
   [System.IO.File]::WriteAllText((Join-Path $legacyLogDir '省电日志.txt'), "legacy log line`r`n", (New-Object System.Text.UTF8Encoding($true)))
   [System.IO.File]::WriteAllText((Join-Path $legacyLogDir '省电日志_旧.txt'), "legacy old log line`r`n", (New-Object System.Text.UTF8Encoding($true)))
@@ -205,12 +201,12 @@ $workerPaths | ConvertTo-Json -Compress
   $migrationSummary = @($migrationOutput | Where-Object { $_ -is [pscustomobject] -and $null -ne $_.PSObject.Properties['ImportedCount'] }) | Select-Object -Last 1
   Assert-True ($null -ne $migrationSummary) '旧数据导入脚本返回汇总对象'
   if ($null -ne $migrationSummary) {
-    Assert-Equal $migrationSummary.ImportedCount 7 '首次导入包含 3 项配置和 4 项日志共 7 项'
+    Assert-Equal $migrationSummary.ImportedCount 6 '首次导入包含 2 项配置和 4 项日志共 6 项'
     Assert-Equal $migrationSummary.SkippedExistingCount 0 '首次导入没有目标已存在跳过项'
     Assert-Equal $migrationSummary.SkippedInvalidCount 0 '首次导入没有无效跳过项'
   }
   Assert-True (Test-Path -LiteralPath (Join-Path $migrationDataRoot 'settings.json')) '功耗设置已导入为 settings.json'
-  Assert-True (Test-Path -LiteralPath (Join-Path $migrationDataRoot 'linkage-settings.json')) '联动设置已导入为 linkage-settings.json'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $migrationDataRoot 'linkage-settings.json'))) '纯手动版本不再导入旧联动设置'
   Assert-True (Test-Path -LiteralPath (Join-Path $migrationDataRoot 'control-memory.json')) '控制算法记忆已导入为 control-memory.json'
   Assert-True (Test-Path -LiteralPath (Join-Path $migrationDataRoot 'logs\power-saving.log')) '省电日志已导入为 logs\power-saving.log'
   Assert-True (Test-Path -LiteralPath (Join-Path $migrationDataRoot 'logs\power-saving.old.log')) '旧省电日志已导入为 logs\power-saving.old.log'
@@ -218,8 +214,6 @@ $workerPaths | ConvertTo-Json -Compress
   Assert-True (Test-Path -LiteralPath (Join-Path $migrationDataRoot 'logs\sensor-samples.old.csv')) '旧采样记录已导入为 logs\sensor-samples.old.csv'
   $importedSettings = Read-PowerSettingsFile -Path (Join-Path $migrationDataRoot 'settings.json')
   Assert-True ($importedSettings.Success -and [math]::Abs([double]$importedSettings.MaximumTargetWatts - 17.5) -lt 1e-9 -and $importedSettings.AutoAdjust -eq $false -and $importedSettings.IsCustom -eq $true) '导入后的功耗设置内容保持正确'
-  $importedLinkage = Read-LinkageSettingsFile -Path (Join-Path $migrationDataRoot 'linkage-settings.json')
-  Assert-True ($importedLinkage.Success -and $importedLinkage.Mode -eq 'Toolbox') '导入后的联动设置内容保持正确'
   foreach ($runtimeName in @('state.json', 'power-plan-transaction.json', 'stop-power-saving.request', 'linkage-rearm.request', 'ui-host.ready', 'show-power-window.request', 'logs\current-status.txt', 'notification-queue')) {
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $migrationDataRoot $runtimeName))) ('未导入运行态或队列：' + $runtimeName)
   }
@@ -229,7 +223,7 @@ $workerPaths | ConvertTo-Json -Compress
   $migrationOutput2 = @(& (Join-Path $projectRoot 'ImportLegacyData.ps1') -LegacyRoot $legacyRoot -DataRoot $migrationDataRoot)
   $migrationSummary2 = @($migrationOutput2 | Where-Object { $_ -is [pscustomobject] -and $null -ne $_.PSObject.Properties['ImportedCount'] }) | Select-Object -Last 1
   Assert-Equal $migrationSummary2.ImportedCount 0 '再次导入不覆盖已有目标'
-  Assert-Equal $migrationSummary2.SkippedExistingCount 7 '再次导入七项均因目标已存在跳过'
+  Assert-Equal $migrationSummary2.SkippedExistingCount 6 '再次导入六项均因目标已存在跳过'
   Assert-Equal ([System.IO.File]::ReadAllText((Join-Path $migrationDataRoot 'settings.json'), [System.Text.Encoding]::UTF8)) '{"marker":"keep"}' '已有目标配置文件内容未被覆盖'
 
   # 无效旧配置跳过并报告，不影响其他有效文件导入
@@ -242,10 +236,10 @@ $workerPaths | ConvertTo-Json -Compress
   $invalidDataRoot = Join-Path $tempRoot '无效配置目标目录'
   $invalidOutput = @(& (Join-Path $projectRoot 'ImportLegacyData.ps1') -LegacyRoot $invalidLegacyRoot -DataRoot $invalidDataRoot)
   $invalidSummary = @($invalidOutput | Where-Object { $_ -is [pscustomobject] -and $null -ne $_.PSObject.Properties['ImportedCount'] }) | Select-Object -Last 1
-  Assert-Equal $invalidSummary.SkippedInvalidCount 2 '无效功耗设置和非法联动设置被跳过'
+  Assert-Equal $invalidSummary.SkippedInvalidCount 1 '无效功耗设置被跳过，旧联动设置文件不再处理'
   Assert-Equal $invalidSummary.ImportedCount 1 '有效日志仍被导入'
   Assert-True (-not (Test-Path -LiteralPath (Join-Path $invalidDataRoot 'settings.json'))) '无效功耗设置未导入'
-  Assert-True (-not (Test-Path -LiteralPath (Join-Path $invalidDataRoot 'linkage-settings.json'))) '非法联动设置未导入'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $invalidDataRoot 'linkage-settings.json'))) '旧联动设置文件不会导入'
   Assert-True (Test-Path -LiteralPath (Join-Path $invalidDataRoot 'logs\power-saving.log')) '有效日志已导入为 logs\power-saving.log'
 }
 finally {

@@ -5,7 +5,7 @@
 . (Join-Path $PSScriptRoot 'PathConfig.ps1')
 $NotificationPaths = Get-PowerSavingPlanPaths -ProgramRoot $PSScriptRoot
 $NotificationQueueDir = $NotificationPaths.NotificationQueueDir
-$NotificationLogPath = $NotificationPaths.NotificationLogPath
+$NotificationLogPath = $NotificationPaths.LogPath
 $NotificationToastLogoPath = $NotificationPaths.LogoPath
 $NotificationToastAppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
 $NotificationToastTag = 'PowerSavingPlanStatus'
@@ -16,12 +16,7 @@ $NotificationCircuitState = @{
   BalloonFailureLogged = $false
 }
 
-function Reset-NotificationCircuit {
-  $NotificationCircuitState.ToastOpen = $false
-  $NotificationCircuitState.ToastFailureLogged = $false
-  $NotificationCircuitState.ToastClearFailureLogged = $false
-  $NotificationCircuitState.BalloonFailureLogged = $false
-}
+
 
 function Clear-NotificationQueue {
   param([string]$QueueDir = $NotificationQueueDir)

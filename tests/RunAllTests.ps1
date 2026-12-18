@@ -12,8 +12,6 @@ if (-not [System.IO.File]::Exists($PowerShellPath)) { throw ('找不到 Windows 
 $tests = @(
   'TestControlAlgorithm.ps1',
   'TestSensorQuality.ps1',
-  'TestLinkageMode.ps1',
-  'TestLinkageWorkflow.ps1',
   'TestConfigRevisionAck.ps1',
   'TestNotificationQueue.ps1',
   'TestWindowLayout.ps1',

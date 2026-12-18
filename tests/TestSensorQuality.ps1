@@ -98,6 +98,31 @@ function New-FakeQualityReading {
   return [pscustomobject]@{ DataQuality = $Quality }
 }
 
+function Get-TestLiveTarget {
+  param(
+    [AllowNull()][object]$ChargePercent,
+    [AllowNull()][object]$CpuLoad,
+    [double]$Cap = 18.0,
+    [bool]$AutoAdjust = $true,
+    [string]$DataQuality = 'Normal'
+  )
+  $state = New-ControlAlgorithmState
+  return [double](Update-ControlTargetState -State $state -ChargePercent $ChargePercent -CpuLoad $CpuLoad -Cap $Cap -AutoAdjust $AutoAdjust -DataQuality $DataQuality)
+}
+
+function Get-TestReadingTarget {
+  param(
+    [Parameter(Mandatory = $true)][object]$Reading,
+    [double]$Cap = 18.0,
+    [bool]$AutoAdjust = $true
+  )
+  $quality = Get-SensorReadingDataQuality -Reading $Reading
+  $charge = if (Test-SensorReadingKnown -Reading $Reading -Name 'ChargePercent') { Get-SensorReadingPropertyValue -Object $Reading -Name 'ChargePercent' } else { $null }
+  $load = if (Test-SensorReadingKnown -Reading $Reading -Name 'CpuLoad') { Get-SensorReadingPropertyValue -Object $Reading -Name 'CpuLoad' } else { $null }
+  $state = New-ControlAlgorithmState
+  return [double](Update-ControlTargetState -State $state -ChargePercent $charge -CpuLoad $load -Cap $Cap -AutoAdjust $AutoAdjust -DataQuality $quality)
+}
+
 try {
   # 1. 质量文案、未知标记与旧版读数兼容
   Assert-Equal (Get-SensorQualityText 'Normal') '正常' '正常状态文案正确'
@@ -106,7 +131,7 @@ try {
   $legacyReading = [pscustomobject]@{ DischargeWatts = 12.3; RemainingWh = 40.0; ChargePercent = 66; CpuLoad = 35 }
   Assert-Equal (Get-SensorReadingDataQuality $legacyReading) 'Normal' '缺少质量字段的旧读数按正常兼容'
   Assert-True (Test-SensorReadingKnown $legacyReading 'CpuLoad') '旧读数有值时视为已知'
-  Assert-Equal (Get-DynamicTarget -ChargePercent 66 -CpuLoad 35 -Cap 18 -AutoAdjust $true) 16.5 '旧版正常目标计算保持不变'
+  Assert-Equal (Get-TestLiveTarget -ChargePercent 66 -CpuLoad 35 -Cap 18 -AutoAdjust $true) 16.5 '正常目标计算基准保持不变'
 
   # 2. 多电池汇总、容量加权电量和性能计数器 CPU 负载
   Reset-SensorMocks
@@ -151,7 +176,7 @@ try {
   Assert-True ($null -eq $noCpu.CpuLoad) 'CPU 读取失败保持 null 而不是 0%'
   Assert-Equal $noCpu.DataQuality 'Partial' 'CPU 负载未知时状态为部分缺失'
   Assert-True ($noCpu.MissingFields.Contains('CpuLoad')) '缺失字段包含 CPU 负载'
-  Assert-Equal (Get-CachedDynamicTarget -Cache @{} -Reading $noCpu -Cap 18 -AutoAdjust $true) 15.5 'CPU 未知时目标为中性15.5W而不是误判轻载'
+  Assert-Equal (Get-TestReadingTarget -Reading $noCpu -Cap 18 -AutoAdjust $true) 15.5 'CPU 未知时目标为中性15.5W而不是误判轻载'
 
   # 4. 无电池状态
   Reset-SensorMocks
@@ -160,13 +185,13 @@ try {
   Assert-True (-not $noBattery.ChargeKnown -and $null -eq $noBattery.ChargePercent) '无电池时电量保持未知而不是100%'
   Assert-True (-not $noBattery.DischargeKnown -and $null -eq $noBattery.DischargeWatts) '无电池时放电功率保持未知而不是0W'
   Assert-True $noBattery.CpuLoadKnown '无电池时仍可读取CPU负载'
-  Assert-Equal (Get-CachedDynamicTarget -Cache @{} -Reading $noBattery -Cap 18 -AutoAdjust $true) 15.5 '无电池时采用中性目标'
+  Assert-Equal (Get-TestReadingTarget -Reading $noBattery -Cap 18 -AutoAdjust $true) 15.5 '无电池时采用中性目标'
   $noBatteryState = [pscustomobject]@{ TargetWatts = 15.5; CurrentMax = 60; DataQuality = $noBattery.DataQuality; DataQualitySuffix = $noBattery.DataQualitySuffix }
   Assert-Equal (Get-RuntimeStatusText -State $noBatteryState) '当前目标 15.5 W · CPU 上限 60% · 无电池，暂不调节' '无电池时托盘追加异常后缀'
 
-  Assert-Equal (Get-DynamicTarget -ChargePercent 50 -CpuLoad 10 -Cap 18 -AutoAdjust $true) 14.5 'CPU轻载正常数据仍按既有低负载分支计算目标'
+  Assert-Equal (Get-TestLiveTarget -ChargePercent 50 -CpuLoad 10 -Cap 18 -AutoAdjust $true) 14.5 'CPU轻载正常数据仍按既有低负载分支计算目标'
   $cpuLightReading = New-SensorReading -DischargeWatts 12 -RemainingWh 40 -ChargePercent 50 -CpuLoad 10 -DischargeKnown $true -RemainingKnown $true -ChargeKnown $true -CpuLoadKnown $true -DataQuality 'Normal'
-  Assert-Equal (Get-CachedDynamicTarget -Cache @{} -Reading $cpuLightReading -Cap 18 -AutoAdjust $true) 14.5 'CPU轻载正常读数目标计算正确'
+  Assert-Equal (Get-TestReadingTarget -Reading $cpuLightReading -Cap 18 -AutoAdjust $true) 14.5 'CPU轻载正常读数目标计算正确'
 
   # 5. 插电无放电状态
   Reset-SensorMocks
@@ -177,7 +202,7 @@ try {
   Assert-Equal $plugged.ChargePercent 100 '插电时按满电容量计算100%电量'
   Assert-Equal $plugged.DischargeWatts 0 '插电无放电时放电功率为0W'
   Assert-True $plugged.PowerOnline '插电状态为只读 True'
-  Assert-Equal (Get-CachedDynamicTarget -Cache @{} -Reading $plugged -Cap 18 -AutoAdjust $true) 15.5 '插电无放电采用中性目标'
+  Assert-Equal (Get-TestReadingTarget -Reading $plugged -Cap 18 -AutoAdjust $true) 15.5 '插电无放电采用中性目标'
   Assert-Equal (Get-SensorQualitySuffix $plugged.DataQuality) '插电中，无放电数据' '插电无放电后缀正确'
 
   # 6. 传感器完全失败：不能默认100%或0%
@@ -192,7 +217,7 @@ try {
   Assert-Equal (Get-NeutralTargetWatts -Cap 18) 15.5 '中性目标在18W软上限下为15.5W'
   Assert-Equal (Get-NeutralTargetWatts -Cap 10) 10 '中性目标在低软上限10W下不超过软上限'
   Assert-Equal (Get-NeutralTargetWatts -Cap 13) 13 '中性目标在13W软上限下为13W'
-  Assert-Equal (Get-DynamicTarget -ChargePercent $null -CpuLoad $null -Cap 18 -AutoAdjust $false -DataQuality 'Unavailable') 18 '自动调节关闭时异常仍返回软上限'
+  Assert-Equal (Get-TestLiveTarget -ChargePercent $null -CpuLoad $null -Cap 18 -AutoAdjust $false -DataQuality 'Unavailable') 18 '自动调节关闭时异常仍返回软上限'
 
   # 7. 电量读取失败不能默认100%
   Reset-SensorMocks
@@ -204,7 +229,7 @@ try {
   Assert-True (-not $noCharge.ChargeKnown -and $null -eq $noCharge.ChargePercent) '电量读取失败保持未知而不是100%'
   Assert-True ($noCharge.MissingFields.Contains('ChargePercent')) '电量未知记录在缺失字段'
   Assert-True $noCharge.DischargeKnown '电量未知不影响已读取的放电功率标记'
-  Assert-Equal (Get-CachedDynamicTarget -Cache @{} -Reading $noCharge -Cap 18 -AutoAdjust $true) 15.5 '电量未知时目标为中性而不进入高电量分支'
+  Assert-Equal (Get-TestReadingTarget -Reading $noCharge -Cap 18 -AutoAdjust $true) 15.5 '电量未知时目标为中性而不进入高电量分支'
 
   # 8. 状态机：单次异常跳过、连续2次清空、20秒过期、恢复重置
   $sensorState = New-SensorQualityState
@@ -240,16 +265,16 @@ try {
   Assert-Equal $r7.ConsecutiveAbnormal 0 '过期恢复后异常计数清零'
   Assert-True (-not $r7.ClearRecent) '过期恢复后不要求继续清空'
 
-  # 9. 目标缓存区分未知值与真实0/100
-  $cache = @{}
+  # 9. 未知读数与真实高电量读数必须进入不同控制状态，不能因目标值同为 15.5W 而混用状态
   $unknownReading = New-SensorReading -DataQuality 'Partial'
-  $unknownValue = Get-CachedDynamicTarget -Cache $cache -Reading $unknownReading -Cap 18 -AutoAdjust $true
-  $unknownKey = [string]$cache['Key']
+  $unknownState = New-ControlAlgorithmState
+  $unknownValue = [double](Update-ControlTargetState -State $unknownState -ChargePercent $null -CpuLoad $null -Cap 18 -AutoAdjust $true -DataQuality 'Partial')
   $knownHighCharge = New-SensorReading -ChargePercent 100 -CpuLoad 20 -ChargeKnown $true -CpuLoadKnown $true -DischargeWatts 10 -DischargeKnown $true -RemainingWh 50 -RemainingKnown $true -DataQuality 'Normal'
-  $knownValue = Get-CachedDynamicTarget -Cache $cache -Reading $knownHighCharge -Cap 18 -AutoAdjust $true
+  $knownState = New-ControlAlgorithmState
+  $knownValue = [double](Update-ControlTargetState -State $knownState -ChargePercent 100 -CpuLoad 20 -Cap 18 -AutoAdjust $true -DataQuality 'Normal')
   Assert-True ($unknownValue -eq 15.5 -and $knownValue -eq 15.5) '未知目标与已知高电量轻载目标数值可为相同15.5W'
-  Assert-True ($unknownKey -ne [string]$cache['Key']) '未知值与真实0/100缓存键必须不同，不能错误复用'
-  Assert-Equal (Get-CachedDynamicTarget -Cache $cache -Reading $knownHighCharge -Cap 18 -AutoAdjust $true) $knownValue '相同已知读数复用缓存结果'
+  Assert-True ($unknownState.ChargeBand -eq '' -and $unknownState.LoadBand -eq '') '未知读数保持空档位，不污染滞回状态'
+  Assert-True ($knownState.ChargeBand -eq 'High' -and $knownState.LoadBand -eq 'Low') '已知高电量轻载读数正确进入 High/Low 档位'
 
   # 10. 状态文本清晰显示未知值、质量原因和只读供电状态
   Write-IdleStatus -Reason '传感器测试前清理'

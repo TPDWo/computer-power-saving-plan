@@ -13,6 +13,53 @@ $projectDir = Split-Path -Parent $PSScriptRoot
 $null = . (Join-Path $projectDir 'PowerSavingWorker.ps1')
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
 
+# 回放专用：旧版控制器的目标计算，仅作为 Legacy 对比基线，不进入生产脚本。
+function Get-LegacyReplayTarget {
+  param(
+    [AllowNull()][object]$ChargePercent,
+    [AllowNull()][object]$CpuLoad,
+    [double]$Cap = 18.0,
+    [bool]$AutoAdjust = $true,
+    [string]$DataQuality = 'Normal'
+  )
+  if (-not $AutoAdjust) { return $Cap }
+  if ([string]::IsNullOrWhiteSpace($DataQuality)) { $DataQuality = 'Normal' }
+  if ($DataQuality -ne 'Normal') { return Get-NeutralTargetWatts -Cap $Cap }
+  if ($null -eq $ChargePercent -or $null -eq $CpuLoad) { return Get-NeutralTargetWatts -Cap $Cap }
+  try {
+    $chargeValue = [double]$ChargePercent
+    $loadValue = [double]$CpuLoad
+  }
+  catch {
+    return Get-NeutralTargetWatts -Cap $Cap
+  }
+  if ([double]::IsNaN($chargeValue) -or [double]::IsInfinity($chargeValue) -or
+      [double]::IsNaN($loadValue) -or [double]::IsInfinity($loadValue)) {
+    return Get-NeutralTargetWatts -Cap $Cap
+  }
+  [double]$target = [math]::Min(16.5, $Cap)
+  if ($chargeValue -lt 15) {
+    $target = [math]::Min(12.0, $Cap)
+    if ($loadValue -ge 70) { $target = [math]::Min(13.0, $Cap) }
+  }
+  elseif ($chargeValue -lt 30) {
+    $target = [math]::Min(14.0, $Cap)
+    if ($loadValue -ge 70) { $target = [math]::Min(15.0, $Cap) }
+    elseif ($loadValue -le 20) { $target = [math]::Min(13.0, $Cap) }
+  }
+  elseif ($chargeValue -lt 60) {
+    $target = [math]::Min(15.5, $Cap)
+    if ($loadValue -ge 70) { $target = $Cap }
+    elseif ($loadValue -le 20) { $target = [math]::Min(14.5, $Cap) }
+  }
+  else {
+    if ($loadValue -ge 70) { $target = $Cap }
+    elseif ($loadValue -le 20) { $target = [math]::Min(15.5, $Cap) }
+  }
+  $floor = [math]::Min($script:ControlMinimumTargetWatts, $Cap)
+  return [math]::Max($floor, [math]::Min($Cap, $target))
+}
+
 function ConvertTo-ReplayNumber {
   param([AllowNull()][object]$Value)
   if ($null -eq $Value) { return $null }
@@ -104,7 +151,7 @@ function Invoke-ReplaySimulation {
       $target = [double](Update-ControlTargetState -State $algorithmState -ChargePercent $charge -CpuLoad $load -Cap $cap -AutoAdjust $true -DataQuality $quality)
     }
     else {
-      $target = [double](Get-DynamicTarget -ChargePercent $charge -CpuLoad $load -Cap $cap -AutoAdjust $true -DataQuality $quality)
+      $target = [double](Get-LegacyReplayTarget -ChargePercent $charge -CpuLoad $load -Cap $cap -AutoAdjust $true -DataQuality $quality)
     }
 
     if ($quality -eq 'Normal') {
