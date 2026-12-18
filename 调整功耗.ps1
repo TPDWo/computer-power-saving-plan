@@ -772,6 +772,8 @@ $script:compactLayoutApplied = $false
 $script:currentMonitorInfo = $null
 $script:currentLayoutMetrics = $null
 $script:currentWindowBounds = $null
+$script:customPanelAnchorLeft = $null
+$script:customPanelAnchorBottom = $null
 
 function Set-CompactLayout {
   param([bool]$Enabled)
@@ -916,25 +918,59 @@ function Apply-MenuLayoutMetrics {
 
 function Update-MenuLayout {
   param(
-    [ValidateSet('BottomRight', 'Preserve')][string]$PositionMode = 'Preserve',
+    [ValidateSet('BottomRight', 'Preserve', 'PreserveBottom')][string]$PositionMode = 'Preserve',
     [ValidateSet('Open', 'Current')][string]$MonitorMode = 'Current'
   )
   Initialize-MenuMetrics
   $monitor = Get-MenuMonitorInfo -Mode $MonitorMode
   $metrics = Get-MenuLayoutMetrics -WorkArea $monitor.WorkArea -BaseWidth $script:baseMenuWidth -NormalBaseHeight $script:normalBaseMenuHeight -CompactBaseHeight $script:compactBaseMenuHeight
   $size = Apply-MenuLayoutMetrics -Metrics $metrics
+  $effectiveMode = $PositionMode
   $currentLeft = $null
   $currentTop = $null
-  if ($PositionMode -eq 'Preserve' -and $window.IsVisible) {
-    $candidateLeft = [double]$window.Left
-    $candidateTop = [double]$window.Top
-    if (-not [double]::IsNaN($candidateLeft) -and -not [double]::IsInfinity($candidateLeft) -and -not [double]::IsNaN($candidateTop) -and -not [double]::IsInfinity($candidateTop)) {
-      $currentLeft = $candidateLeft
-      $currentTop = $candidateTop
+  $currentBottom = $null
+  if ($window.IsVisible) {
+    if ($effectiveMode -eq 'PreserveBottom') {
+      if ($null -ne $script:customPanelAnchorLeft -and $null -ne $script:customPanelAnchorBottom) {
+        $candidateLeft = [double]$script:customPanelAnchorLeft
+        $candidateBottom = [double]$script:customPanelAnchorBottom
+        if (-not [double]::IsNaN($candidateLeft) -and -not [double]::IsInfinity($candidateLeft) -and -not [double]::IsNaN($candidateBottom) -and -not [double]::IsInfinity($candidateBottom)) {
+          $currentLeft = $candidateLeft
+          $currentBottom = $candidateBottom
+        }
+        else {
+          $effectiveMode = 'Preserve'
+        }
+      }
+      else {
+        $effectiveMode = 'Preserve'
+      }
+    }
+    if ($effectiveMode -eq 'Preserve') {
+      $candidateLeft = [double]$window.Left
+      $candidateTop = [double]$window.Top
+      if (-not [double]::IsNaN($candidateLeft) -and -not [double]::IsInfinity($candidateLeft) -and -not [double]::IsNaN($candidateTop) -and -not [double]::IsInfinity($candidateTop)) {
+        $currentLeft = $candidateLeft
+        $currentTop = $candidateTop
+      }
+      else {
+        $effectiveMode = 'BottomRight'
+      }
     }
   }
-  if ($null -eq $currentLeft -or $null -eq $currentTop) { $PositionMode = 'BottomRight' }
-  $position = Get-MenuWindowPosition -WorkArea $monitor.WorkArea -WindowWidth ([double]$size.Width) -WindowHeight ([double]$size.Height) -EdgeMargin $script:MenuLayoutEdgeMargin -Mode $PositionMode -CurrentLeft $currentLeft -CurrentTop $currentTop
+  else {
+    $effectiveMode = 'BottomRight'
+  }
+  if ($PositionMode -eq 'PreserveBottom') {
+    $script:customPanelAnchorLeft = $null
+    $script:customPanelAnchorBottom = $null
+  }
+  if ($effectiveMode -eq 'BottomRight') {
+    $currentLeft = $null
+    $currentTop = $null
+    $currentBottom = $null
+  }
+  $position = Get-MenuWindowPosition -WorkArea $monitor.WorkArea -WindowWidth ([double]$size.Width) -WindowHeight ([double]$size.Height) -EdgeMargin $script:MenuLayoutEdgeMargin -Mode $effectiveMode -CurrentLeft $currentLeft -CurrentTop $currentTop -CurrentBottom $currentBottom
   $script:finalLeft = [double]$position.Left
   $script:finalTop = [double]$position.Top
   $script:currentMonitorInfo = $monitor
@@ -944,7 +980,7 @@ function Update-MenuLayout {
 
 function Refresh-MenuLayout {
   param(
-    [ValidateSet('BottomRight', 'Preserve')][string]$PositionMode = 'Preserve',
+    [ValidateSet('BottomRight', 'Preserve', 'PreserveBottom')][string]$PositionMode = 'Preserve',
     [ValidateSet('Open', 'Current')][string]$MonitorMode = 'Current'
   )
   if ($script:isClosing) { return }
@@ -959,7 +995,16 @@ function Refresh-MenuLayout {
 }
 
 function Request-MenuLayoutRefresh {
+  param(
+    [ValidateSet('Preserve', 'PreserveBottom')][string]$PositionMode = 'Preserve'
+  )
   if ($script:isClosing -or -not $window.IsVisible -or -not $script:isOpen) { return }
+  if ($PositionMode -eq 'PreserveBottom') {
+    $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Render, [System.Action]{
+      Refresh-MenuLayout -PositionMode 'PreserveBottom' -MonitorMode 'Current'
+    }) | Out-Null
+    return
+  }
   $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Render, [System.Action]{
     Refresh-MenuLayout
   }) | Out-Null
@@ -1049,7 +1094,7 @@ $modeToolboxRadio.Add_Checked({
 $wattSlider.Add_ValueChanged({
   if ($script:LoadingSettings) { return }
   # 移动滑块会放弃尚未确认的自定义输入。
-  $customPanel.Visibility = 'Collapsed'
+  [void](Set-CustomPanelExpanded -Expanded $false)
   Request-MenuLayoutRefresh
   $script:selectedWatts = [double]$wattSlider.Value
   $script:customMode = $false
@@ -1080,6 +1125,29 @@ function Get-ProposedText {
   return $Current.Substring(0, $Start) + $Insert + $Current.Substring($Start + $Length)
 }
 
+function Set-CustomPanelExpanded {
+  param([bool]$Expanded)
+  $isVisible = ($customPanel.Visibility -eq 'Visible')
+  if ($isVisible -eq $Expanded) { return $false }
+  if ($window.IsVisible -and $null -ne $script:currentWindowBounds) {
+    $anchor = $script:currentWindowBounds
+    $script:customPanelAnchorLeft = [double]$anchor.Left
+    $script:customPanelAnchorBottom = [double]$anchor.Top + [double]$anchor.Height
+  }
+  else {
+    $script:customPanelAnchorLeft = $null
+    $script:customPanelAnchorBottom = $null
+  }
+  if ($Expanded) {
+    $customPanel.Visibility = 'Visible'
+  }
+  else {
+    $customPanel.Visibility = 'Collapsed'
+  }
+  Request-MenuLayoutRefresh -PositionMode 'PreserveBottom'
+  return $true
+}
+
 function Confirm-CustomWatts {
   $parsedValue = 0.0
   $reason = ''
@@ -1093,8 +1161,7 @@ function Confirm-CustomWatts {
   }
   $script:selectedWatts = $parsedValue
   $script:customMode = $true
-  $customPanel.Visibility = 'Collapsed'
-  Request-MenuLayoutRefresh
+  [void](Set-CustomPanelExpanded -Expanded $false)
   $window.Activate()
   Update-Display
   return $true
@@ -1102,15 +1169,13 @@ function Confirm-CustomWatts {
 
 $customButton.Add_Click({
   if ($customPanel.Visibility -eq 'Visible') {
-    $customPanel.Visibility = 'Collapsed'
-    Request-MenuLayoutRefresh
+    [void](Set-CustomPanelExpanded -Expanded $false)
     return
   }
   $customWatts.Text = Format-Watts $script:selectedWatts
   $customError.Text = Get-WattsFormatHint
   $customError.Visibility = 'Collapsed'
-  $customPanel.Visibility = 'Visible'
-  Request-MenuLayoutRefresh
+  [void](Set-CustomPanelExpanded -Expanded $true)
   $window.Activate()
   $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Input, [System.Action]{
     if ($customPanel.Visibility -eq 'Visible') {
@@ -1168,8 +1233,7 @@ $customWatts.Add_KeyDown({
     $eventArgs.Handled = $true
   }
   elseif ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
-    $customPanel.Visibility = 'Collapsed'
-    Request-MenuLayoutRefresh
+    [void](Set-CustomPanelExpanded -Expanded $false)
     $eventArgs.Handled = $true
   }
 })
@@ -1191,8 +1255,7 @@ $window.Add_KeyDown({
   param($sender, $eventArgs)
   if ($eventArgs.Key -eq [System.Windows.Input.Key]::Escape) {
     if ($customPanel.Visibility -eq 'Visible') {
-      $customPanel.Visibility = 'Collapsed'
-      Request-MenuLayoutRefresh
+      [void](Set-CustomPanelExpanded -Expanded $false)
       $eventArgs.Handled = $true
     }
     else {
@@ -1430,6 +1493,14 @@ if ($ValidateOnly) {
   if ([math]::Abs(($preservePosition.Left + $preservePosition.Width) - ($scenario1080.Dip.Right - $script:MenuLayoutEdgeMargin)) -gt 0.01 -or
       [math]::Abs($preservePosition.Top - ($scenario1080.Dip.Top + $script:MenuLayoutEdgeMargin)) -gt 0.01) {
     throw '保留位置模式夹紧结果不正确。'
+  }
+  $bottomBase = Get-MenuWindowPosition -WorkArea $scenario1080.Dip -WindowWidth $scenario1080.Metrics.WindowWidth -WindowHeight $scenario1080.Metrics.WindowHeight -EdgeMargin $script:MenuLayoutEdgeMargin -Mode BottomRight
+  $bottomExpanded = Get-MenuWindowPosition -WorkArea $scenario1080.Dip -WindowWidth $scenario1080.Metrics.WindowWidth -WindowHeight ($scenario1080.Metrics.WindowHeight + 80) -EdgeMargin $script:MenuLayoutEdgeMargin -Mode PreserveBottom -CurrentLeft $bottomBase.Left -CurrentBottom ($bottomBase.Top + $bottomBase.Height)
+  $bottomRestored = Get-MenuWindowPosition -WorkArea $scenario1080.Dip -WindowWidth $scenario1080.Metrics.WindowWidth -WindowHeight $scenario1080.Metrics.WindowHeight -EdgeMargin $script:MenuLayoutEdgeMargin -Mode PreserveBottom -CurrentLeft $bottomExpanded.Left -CurrentBottom ($bottomExpanded.Top + $bottomExpanded.Height)
+  if ([math]::Abs($bottomExpanded.Top + $bottomExpanded.Height - ($bottomBase.Top + $bottomBase.Height)) -gt 0.01 -or
+      [math]::Abs($bottomRestored.Top - $bottomBase.Top) -gt 0.01 -or
+      [math]::Abs($bottomRestored.Left - $bottomBase.Left) -gt 0.01) {
+    throw '自定义栏展开后收起未恢复原位置。'
   }
 
   $null = Apply-MenuLayoutMetrics -Metrics $tiny.Metrics
