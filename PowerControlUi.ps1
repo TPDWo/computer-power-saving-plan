@@ -28,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'LinkageMode.ps1')
 . (Join-Path $PSScriptRoot 'UiLauncher.ps1')
 
-if (-not $ValidateOnly -and -not $AnimationSelfTest -and -not $UiLaunchRequested -and (Test-ProcessElevated)) {
+if (-not $ValidateOnly -and -not $AnimationSelfTest -and -not $UiLaunchRequested -and -not $StatusProbe -and (Test-ProcessElevated)) {
   $deElevatedLauncher = if ($TrayHost) { Join-Path $PSScriptRoot 'StartPowerTray.vbs' } else { Join-Path $PSScriptRoot 'OpenPowerControl.vbs' }
   if (-not (Test-Path -LiteralPath $deElevatedLauncher)) {
     throw "找不到界面启动器：$deElevatedLauncher"

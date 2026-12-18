@@ -8,6 +8,11 @@ function Write-AtomicTextFile {
   )
   if ([string]::IsNullOrWhiteSpace($Path)) { throw '原子写入路径不能为空。' }
   if ($null -eq $Content) { $Content = '' }
+  # 首次运行或全新便携环境里目标目录可能尚不存在，先补建再写临时文件。
+  $parentDirectory = [System.IO.Path]::GetDirectoryName($Path)
+  if (-not [string]::IsNullOrWhiteSpace($parentDirectory) -and -not [System.IO.Directory]::Exists($parentDirectory)) {
+    [void][System.IO.Directory]::CreateDirectory($parentDirectory)
+  }
   $tempPath = $Path + '.tmp.' + [guid]::NewGuid().ToString('N')
   $backupPath = $tempPath + '.bak'
   try {

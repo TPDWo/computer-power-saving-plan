@@ -209,7 +209,15 @@ function Set-PowerSavingShortcut {
 
   $written = Get-PowerSavingShortcutSnapshot -ShortcutPath $ShortcutPath
   if (-not (Test-PowerSavingShortcutMatchesSpec -Snapshot $written -Spec $spec)) {
-    throw "写入快捷方式后校验失败：$ShortcutPath"
+    $diff = @()
+    foreach ($field in @('TargetPath', 'Arguments', 'WorkingDirectory', 'IconLocation', 'Description')) {
+      $expectedValue = [string]$spec.$field
+      $actualValue = [string]$written.$field
+      if (-not [string]::Equals($expectedValue, $actualValue, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $diff += ($field + '：期望=[' + $expectedValue + '] 实际=[' + $actualValue + ']')
+      }
+    }
+    throw ("写入快捷方式后校验失败：$ShortcutPath。" + ($diff -join '；'))
   }
   $action = 'Updated'
   if (-not $existedBefore) { $action = 'Created' }

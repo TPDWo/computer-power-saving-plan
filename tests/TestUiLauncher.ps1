@@ -48,6 +48,7 @@ $tempDir = Join-Path $env:TEMP ('PowerSavingPlanUiLauncherTest_' + [guid]::NewGu
 
 try {
   New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+  Set-Content -LiteralPath (Join-Path $tempDir 'same_dir_marker.txt') -Value 'marker' -Encoding ASCII
 
   # 1. 普通权限启动顺序固定：先桌面 Shell，再当前用户最低权限任务，不含直接回退
   Assert-Equal ((Get-UserUiLaunchCandidates) -join ',') 'Explorer,ScheduledTask' '普通权限启动候选顺序正确'
@@ -111,7 +112,7 @@ try {
   Assert-True ($batterySource.Contains(". (Join-Path `$PSScriptRoot 'UiLauncher.ps1')")) 'worker 脚本加载界面启动模块'
   Assert-True ($batterySource.Contains('Start-UserUiProcess -LauncherPath $UiHostLauncherPath')) 'worker 托盘入口使用统一普通权限启动 helper'
   Assert-True (-not $batterySource.Contains('Start-Process -FilePath "$env:SystemRoot\System32\wscript.exe"')) 'worker 脚本不再保留直接 wscript 管理员回退'
-  Assert-True ($uiSource.Contains('-not $UiLaunchRequested -and (Test-ProcessElevated)')) '界面入口检测管理员权限并避免重复重拉'
+  Assert-True ($uiSource.Contains('-not $StatusProbe -and (Test-ProcessElevated)')) '界面入口检测管理员权限并避免重复重拉'
   Assert-True ($uiSource.Contains('Start-UserUiProcess -LauncherPath $deElevatedLauncher')) '管理员启动界面时通过普通权限 helper 重拉'
   Assert-True ($launchSource.Contains('$definition.Principal.RunLevel = 0')) '任务计划回退明确使用最低权限'
   Assert-True ($launchSource.Contains('$definition.Principal.LogonType = 3')) '任务计划回退使用当前用户交互式令牌'
@@ -166,7 +167,18 @@ $payload = 'Path=' + $PSCommandPath + "`nFlag=" + $flag + "`nUiLaunchRequested="
     Assert-True (Test-Path -LiteralPath $resolvedPath) ($vbsPair.Name + ' 能启动同目录桩脚本')
     if (Test-Path -LiteralPath $resolvedPath) {
       $resolvedText = [System.IO.File]::ReadAllText($resolvedPath, [System.Text.Encoding]::UTF8)
-      Assert-True ($resolvedText.Contains('Path=' + (Join-Path $tempDir 'PowerControlUi.ps1'))) ($vbsPair.Name + ' 解析到临时同目录绝对路径')
+      $pathLine = ($resolvedText -split "`n" | Where-Object { $_ -like 'Path=*' } | Select-Object -First 1)
+      if ($null -ne $pathLine) { $pathLine = $pathLine.Substring(5).Trim() }
+      # 临时目录在部分环境（如 CI 的 RUNNER~1）会以 8.3 短名出现，回读可能是长名，
+      # 因此不比较字符串，而是用同目录标记文件确认解析到了同一目录。
+      $sameDirectory = $false
+      if (-not [string]::IsNullOrWhiteSpace($pathLine)) {
+        $resolvedDirectory = [System.IO.Path]::GetDirectoryName($pathLine)
+        $sameDirectory = ([System.IO.Path]::GetFileName($pathLine) -eq 'PowerControlUi.ps1') -and
+          (-not [string]::IsNullOrWhiteSpace($resolvedDirectory)) -and
+          (Test-Path -LiteralPath (Join-Path $resolvedDirectory 'same_dir_marker.txt'))
+      }
+      Assert-True $sameDirectory ($vbsPair.Name + ' 解析到临时同目录绝对路径')
       Assert-True ($resolvedText.Contains('Flag=' + $vbsPair.ExpectedFlag)) ($vbsPair.Name + ' 传入预期入口参数')
       Assert-True ($resolvedText.Contains('UiLaunchRequested=True')) ($vbsPair.Name + ' 传入界面重拉标记以避免提权循环')
     }
