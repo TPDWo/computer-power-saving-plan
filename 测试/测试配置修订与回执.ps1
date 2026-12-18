@@ -324,7 +324,7 @@ try {
     AppliedConfigSchemaVersion = 2
     AppliedConfigRevision = 2
     ConfigAppliedAtUtc = [DateTime]::UtcNow.ToString('o')
-    ConfigApplyError = '功耗设置读取失败：瓦数无效'
+    ConfigApplyError = '功耗设置读取失败，继续使用上次有效设置：瓦数无效：请输入 5–100 W 的数字，最多 1 位小数。'
     ConfigApplyErrorRevision = 3
     ConfigApplyErrorAtUtc = [DateTime]::UtcNow.ToString('o')
   }
@@ -332,6 +332,7 @@ try {
   Assert-Equal $status.Status 'ApplyFailed' '对应修订错误应判定为 ApplyFailed'
   Assert-Contains $status.Text '应用失败' '应用失败提示不正确'
   Assert-Contains $status.Text '瓦数无效' '应用失败提示应包含原因'
+  Assert-Equal $status.Text '应用失败：瓦数无效：请输入 5–100 W 的数字，最多 1 位小数。后台继续使用上次有效设置。' '应用失败原因不应重复回退前缀'
 
   $oldErrorState = [pscustomobject]@{
     MaximumTargetWatts = 17.5
@@ -351,6 +352,8 @@ try {
   Assert-Equal $status.Status 'ApplyFailed' '无效配置应判定为 ApplyFailed'
   Assert-Contains $status.Text '应用失败' '无效配置提示不正确'
   Assert-Contains $status.Text '瓦数无效' '无效配置提示应包含状态错误原因'
+  $status = Get-PowerSettingsReceiptStatus -Settings $invalidSettings -State $null -StateExists $false -WorkerAlive $false
+  Assert-Equal $status.Text '应用失败：瓦数无效：超出范围。后台继续使用上次有效设置。' '无运行状态时无效配置提示不正确'
 
   # 5. worker 存活与心跳判断
   $now = [DateTime]::UtcNow

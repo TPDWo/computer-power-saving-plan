@@ -469,7 +469,7 @@ function Update-ConfigStatusDisplay {
   if ($script:PendingSaveActive -and $statusResult.Status -eq 'Idle' -and $snapshot.Exists -and -not $snapshot.WorkerAlive) {
     $statusText = '省电已停止，设置将在下次开启时生效'
   }
-  $configStatusText.Text = $statusText
+  Set-ConfigStatusText -Text $statusText
 
   if ($script:PendingSaveActive) {
     if ($statusResult.Status -eq 'Applied') {
@@ -497,7 +497,7 @@ function Update-ConfigStatusDisplay {
       $saveButton.Content = '保存设置'
       $saveButton.IsEnabled = $true
       if ($snapshot.Exists) {
-        $configStatusText.Text = '省电已停止，设置将在下次开启时生效'
+        Set-ConfigStatusText -Text '省电已停止，设置将在下次开启时生效'
       }
     }
   }
@@ -589,6 +589,16 @@ function Request-MenuLayoutRefresh {
   $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Render, [System.Action]{
     Refresh-MenuLayout
   }) | Out-Null
+}
+
+function Set-ConfigStatusText {
+  param([string]$Text)
+  $newText = [string]$Text
+  if ($configStatusText.Text -eq $newText) { return }
+  $configStatusText.Text = $newText
+  if ($window.IsVisible -and -not $script:isClosing) {
+    Request-MenuLayoutRefresh
+  }
 }
 
 function Close-PowerMenu {
@@ -791,13 +801,13 @@ $saveButton.Add_Click({
     $null = Save-PowerSettings
   }
   catch {
-    $configStatusText.Text = '保存失败：' + $_.Exception.Message
+    Set-ConfigStatusText -Text ('保存失败：' + $_.Exception.Message)
     return
   }
 
   $script:CurrentConfigResult = Read-PowerSettingsFile -Path $SettingsPath
   if (-not $script:CurrentConfigResult.Success) {
-    $configStatusText.Text = '保存失败：' + [string]$script:CurrentConfigResult.ErrorMessage
+    Set-ConfigStatusText -Text ('保存失败：' + [string]$script:CurrentConfigResult.ErrorMessage)
     return
   }
 
@@ -820,7 +830,7 @@ $saveButton.Add_Click({
     $saveButton.Content = '已保存'
     $saveButton.IsEnabled = $false
     Update-ConfigStatusDisplay
-    $configStatusText.Text = '已保存，省电未运行，下次开启时生效'
+    Set-ConfigStatusText -Text '已保存，省电未运行，下次开启时生效'
     $script:AutoCloseDueAt = (Get-Date).AddMilliseconds(1000)
     if ($null -ne $script:ConfigStatusTimer -and -not $script:ConfigStatusTimer.IsEnabled) {
       $script:ConfigStatusTimer.Start()

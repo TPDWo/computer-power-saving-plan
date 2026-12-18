@@ -364,6 +364,21 @@ function Test-PowerSettingsWorkerAlive {
   return ($ageSeconds -ge -5 -and $ageSeconds -le $HeartbeatTimeoutSeconds)
 }
 
+function Format-PowerSettingsApplyErrorReason {
+  param([string]$Reason)
+  $text = if ([string]::IsNullOrWhiteSpace($Reason)) { '配置无效' } else { $Reason.Trim() }
+  $readPrefix = '功耗设置读取失败，继续使用上次有效设置：'
+  if ($text.StartsWith($readPrefix, [System.StringComparison]::Ordinal)) {
+    $text = $text.Substring($readPrefix.Length)
+  }
+  elseif ($text.StartsWith('功耗设置文件不存在，继续使用当前有效设置', [System.StringComparison]::Ordinal)) {
+    $text = '功耗设置文件不存在'
+  }
+  $text = $text.Trim().TrimEnd('。')
+  if ([string]::IsNullOrWhiteSpace($text)) { return '配置无效' }
+  return $text
+}
+
 function Get-PowerSettingsReceiptStatus {
   param(
     [Parameter(Mandatory = $true)][object]$Settings,
@@ -375,14 +390,15 @@ function Get-PowerSettingsReceiptStatus {
   )
   if (-not [bool]$Settings.Success) {
     $reason = [string]$Settings.ErrorMessage
-    if ([string]::IsNullOrWhiteSpace($reason)) { $reason = '配置无效。' }
+    if ([string]::IsNullOrWhiteSpace($reason)) { $reason = '配置无效' }
     if ($WorkerAlive -and $StateExists -and $null -ne $State) {
       $stateError = [string](Get-PowerSettingsPropertyValue -Object $State -Name 'ConfigApplyError')
       if (-not [string]::IsNullOrWhiteSpace($stateError)) { $reason = $stateError }
     }
+    $reason = Format-PowerSettingsApplyErrorReason -Reason $reason
     return [pscustomobject]@{
       Status = 'ApplyFailed'
-      Text = ('应用失败：{0} 后台继续使用上次有效设置。' -f $reason)
+      Text = ('应用失败：{0}。后台继续使用上次有效设置。' -f $reason)
     }
   }
   if (-not $StateExists -or $null -eq $State -or -not $WorkerAlive) {
@@ -404,9 +420,10 @@ function Get-PowerSettingsReceiptStatus {
     [void][int]::TryParse([string]$errorRevisionRaw, [ref]$errorRevision)
   }
   if (-not [string]::IsNullOrWhiteSpace($errorText) -and $errorRevision -eq [int]$Settings.Revision) {
+    $errorReason = Format-PowerSettingsApplyErrorReason -Reason $errorText
     return [pscustomobject]@{
       Status = 'ApplyFailed'
-      Text = ('应用失败：{0} 后台继续使用上次有效设置。' -f $errorText)
+      Text = ('应用失败：{0}。后台继续使用上次有效设置。' -f $errorReason)
     }
   }
   if (Test-PowerSettingsReceiptMatches -Settings $Settings -State $State) {
