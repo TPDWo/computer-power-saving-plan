@@ -18,6 +18,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '进程互斥锁.ps1')
 . (Join-Path $PSScriptRoot '文件原子写入.ps1')
 . (Join-Path $PSScriptRoot '通知功能.ps1')
+. (Join-Path $PSScriptRoot '传感器质量.ps1')
 
 $SettingsPath = Join-Path $PSScriptRoot '功耗设置.json'
 $LogoPath = Join-Path $PSScriptRoot '功耗图标.png'
@@ -253,7 +254,7 @@ $xaml = @"
           </Grid.RowDefinitions>
           <TextBlock Grid.Row="0" Text="当前功耗软上限" FontSize="12" FontWeight="SemiBold" Foreground="$textBrush"/>
           <TextBlock x:Name="CapText" Grid.Row="1" Margin="0,2,0,0" Text="18 W" FontSize="34" FontWeight="SemiBold"/>
-          <TextBlock x:Name="RuntimeText" Grid.Row="2" Margin="0,3,0,0" Text="设置将在下次开启省电时使用" FontSize="11" Foreground="$secondaryBrush"/>
+          <TextBlock x:Name="RuntimeText" Grid.Row="2" Margin="0,3,0,0" Text="设置将在下次开启省电时使用" FontSize="11" Foreground="$secondaryBrush" TextWrapping="Wrap"/>
           <TextBlock x:Name="ConfigStatusText" Grid.Row="3" Margin="0,3,0,0" Text="省电未运行，保存后将在下次开启生效" FontSize="11" Foreground="$secondaryBrush" TextWrapping="Wrap"/>
         </Grid>
       </Border>
@@ -454,12 +455,12 @@ function Update-ConfigStatusDisplay {
   }
   if ($snapshot.ReadOk) {
     try {
-      $runtimeText.Text = '当前目标 {0:0.#} W · CPU 上限 {1}%' -f [double]$snapshot.State.TargetWatts, [int]$snapshot.State.CurrentMax
+      Set-RuntimeStatusText -Text (Get-RuntimeStatusText -State $snapshot.State)
     }
     catch { }
   }
   elseif (-not $script:PendingSaveActive) {
-    $runtimeText.Text = '省电未运行，设置将在下次开启时使用'
+    Set-RuntimeStatusText -Text '省电未运行，设置将在下次开启时使用'
   }
 
   if ($null -eq $script:CurrentConfigResult) {
@@ -599,6 +600,16 @@ function Request-MenuLayoutRefresh {
   $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Render, [System.Action]{
     Refresh-MenuLayout
   }) | Out-Null
+}
+
+function Set-RuntimeStatusText {
+  param([string]$Text)
+  $newText = [string]$Text
+  if ($runtimeText.Text -eq $newText) { return }
+  $runtimeText.Text = $newText
+  if ($window.IsVisible -and -not $script:isClosing) {
+    Request-MenuLayoutRefresh
+  }
 }
 
 function Set-ConfigStatusText {
@@ -941,6 +952,11 @@ if ($ValidateOnly) {
     throw '窗口位置超出当前工作区。'
   }
   if ($customWatts.Width -ne 52) { throw '自定义功耗输入框宽度不是52。' }
+  if ($runtimeText.TextWrapping -ne [System.Windows.TextWrapping]::Wrap) { throw '运行状态说明未启用自动换行。' }
+  $abnormalRuntimeText = Get-RuntimeStatusText -State ([pscustomobject]@{ TargetWatts = 15.5; CurrentMax = 60; DataQuality = 'PluggedNoDischarge'; DataQualitySuffix = '插电中，无放电数据' })
+  if ($abnormalRuntimeText -ne '当前目标 15.5 W · CPU 上限 60% · 插电中，无放电数据') { throw '异常传感器后缀未正确拼接到运行状态文案。' }
+  $normalRuntimeText = Get-RuntimeStatusText -State ([pscustomobject]@{ TargetWatts = 15.5; CurrentMax = 60 })
+  if ($normalRuntimeText -ne '当前目标 15.5 W · CPU 上限 60%') { throw '正常状态运行文案发生变化。' }
   $digitComposition = [System.Windows.Input.TextComposition]::new([System.Windows.Input.InputManager]::Current, $customWatts, '7')
   $digitArgs = [System.Windows.Input.TextCompositionEventArgs]::new([System.Windows.Input.Keyboard]::PrimaryDevice, $digitComposition)
   $digitArgs.RoutedEvent = [System.Windows.UIElement]::PreviewTextInputEvent

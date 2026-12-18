@@ -25,6 +25,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '进程互斥锁.ps1')
 . (Join-Path $PSScriptRoot '文件原子写入.ps1')
 . (Join-Path $PSScriptRoot '通知功能.ps1')
+. (Join-Path $PSScriptRoot '传感器质量.ps1')
 $PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $PlanName = '动态省电'
 $BoostGuid = 'be337238-0d82-4146-a960-4f3749d470c7'
@@ -615,53 +616,54 @@ function Test-WorkerRunning {
   return (Test-WorkerIdentityMatches -State $State)
 }
 
-function Get-BatteryReading {
-  $battery = Get-CimInstance -Namespace 'root/wmi' -ClassName BatteryStatus -ErrorAction SilentlyContinue |
-    Select-Object -First 1
-  if ($null -eq $battery) { return $null }
-  $batteryInfo = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
-  $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
-  $charge = 100
-  if ($null -ne $batteryInfo -and $null -ne $batteryInfo.EstimatedChargeRemaining) {
-    $charge = [int]$batteryInfo.EstimatedChargeRemaining
-  }
-  $cpuLoad = 0
-  if ($null -ne $cpu -and $null -ne $cpu.LoadPercentage) { $cpuLoad = [int]$cpu.LoadPercentage }
-  return [pscustomobject]@{
-    DischargeWatts = [math]::Round(([double]$battery.DischargeRate / 1000), 1)
-    RemainingWh = [math]::Round(([double]$battery.RemainingCapacity / 1000), 1)
-    ChargePercent = $charge
-    CpuLoad = $cpuLoad
-  }
+function Get-NeutralTargetWatts {
+  param([double]$Cap = 18.0)
+  $floor = [math]::Min($MinimumTargetWatts, $Cap)
+  return [math]::Max($floor, [math]::Min($Cap, 15.5))
 }
 
 function Get-DynamicTarget {
   param(
-    [int]$ChargePercent,
-    [int]$CpuLoad,
+    [AllowNull()][object]$ChargePercent,
+    [AllowNull()][object]$CpuLoad,
     [double]$Cap = 18.0,
-    [bool]$AutoAdjust = $true
+    [bool]$AutoAdjust = $true,
+    [string]$DataQuality = 'Normal'
   )
   if (-not $AutoAdjust) { return $Cap }
+  if ([string]::IsNullOrWhiteSpace($DataQuality)) { $DataQuality = 'Normal' }
+  if ($DataQuality -ne 'Normal') { return Get-NeutralTargetWatts -Cap $Cap }
+  if ($null -eq $ChargePercent -or $null -eq $CpuLoad) { return Get-NeutralTargetWatts -Cap $Cap }
+  try {
+    $chargeValue = [double]$ChargePercent
+    $loadValue = [double]$CpuLoad
+  }
+  catch {
+    return Get-NeutralTargetWatts -Cap $Cap
+  }
+  if ([double]::IsNaN($chargeValue) -or [double]::IsInfinity($chargeValue) -or
+      [double]::IsNaN($loadValue) -or [double]::IsInfinity($loadValue)) {
+    return Get-NeutralTargetWatts -Cap $Cap
+  }
 
   [double]$target = [math]::Min(16.5, $Cap)
-  if ($ChargePercent -lt 15) {
+  if ($chargeValue -lt 15) {
     $target = [math]::Min(12.0, $Cap)
-    if ($CpuLoad -ge 70) { $target = [math]::Min(13.0, $Cap) }
+    if ($loadValue -ge 70) { $target = [math]::Min(13.0, $Cap) }
   }
-  elseif ($ChargePercent -lt 30) {
+  elseif ($chargeValue -lt 30) {
     $target = [math]::Min(14.0, $Cap)
-    if ($CpuLoad -ge 70) { $target = [math]::Min(15.0, $Cap) }
-    elseif ($CpuLoad -le 20) { $target = [math]::Min(13.0, $Cap) }
+    if ($loadValue -ge 70) { $target = [math]::Min(15.0, $Cap) }
+    elseif ($loadValue -le 20) { $target = [math]::Min(13.0, $Cap) }
   }
-  elseif ($ChargePercent -lt 60) {
+  elseif ($chargeValue -lt 60) {
     $target = [math]::Min(15.5, $Cap)
-    if ($CpuLoad -ge 70) { $target = $Cap }
-    elseif ($CpuLoad -le 20) { $target = [math]::Min(14.5, $Cap) }
+    if ($loadValue -ge 70) { $target = $Cap }
+    elseif ($loadValue -le 20) { $target = [math]::Min(14.5, $Cap) }
   }
   else {
-    if ($CpuLoad -ge 70) { $target = $Cap }
-    elseif ($CpuLoad -le 20) { $target = [math]::Min(15.5, $Cap) }
+    if ($loadValue -ge 70) { $target = $Cap }
+    elseif ($loadValue -le 20) { $target = [math]::Min(15.5, $Cap) }
   }
   $floor = [math]::Min($MinimumTargetWatts, $Cap)
   return [math]::Max($floor, [math]::Min($Cap, $target))
@@ -674,12 +676,29 @@ function Get-CachedDynamicTarget {
     [double]$Cap = 18.0,
     [bool]$AutoAdjust = $true
   )
-  $capText = ([double]$Cap).ToString('R', [System.Globalization.CultureInfo]::InvariantCulture)
-  $key = '{0}|{1}|{2}|{3}' -f [int]$Reading.ChargePercent, [int]$Reading.CpuLoad, $capText, [bool]$AutoAdjust
+  $inv = [System.Globalization.CultureInfo]::InvariantCulture
+  $quality = Get-SensorReadingDataQuality -Reading $Reading
+  $chargeKnown = Test-SensorReadingKnown -Reading $Reading -Name 'ChargePercent'
+  $loadKnown = Test-SensorReadingKnown -Reading $Reading -Name 'CpuLoad'
+  $chargeValue = Get-SensorReadingPropertyValue -Object $Reading -Name 'ChargePercent'
+  $loadValue = Get-SensorReadingPropertyValue -Object $Reading -Name 'CpuLoad'
+  $chargeKey = 'unknown'
+  $loadKey = 'unknown'
+  if ($chargeKnown -and $null -ne $chargeValue) {
+    try { $chargeKey = ([double]$chargeValue).ToString('0.##', $inv) } catch { $chargeKey = 'unknown' }
+  }
+  if ($loadKnown -and $null -ne $loadValue) {
+    try { $loadKey = ([double]$loadValue).ToString('0.##', $inv) } catch { $loadKey = 'unknown' }
+  }
+  $capText = ([double]$Cap).ToString('R', $inv)
+  $autoText = if ($AutoAdjust) { '1' } else { '0' }
+  $key = '{0}|{1}|{2}|{3}|{4}' -f $quality, $chargeKey, $loadKey, $capText, $autoText
   if ($Cache.ContainsKey('Key') -and [string]$Cache['Key'] -eq $key) {
     return [double]$Cache['Value']
   }
-  $value = Get-DynamicTarget -ChargePercent ([int]$Reading.ChargePercent) -CpuLoad ([int]$Reading.CpuLoad) -Cap ([double]$Cap) -AutoAdjust ([bool]$AutoAdjust)
+  $chargeArg = if ($chargeKnown) { $chargeValue } else { $null }
+  $loadArg = if ($loadKnown) { $loadValue } else { $null }
+  $value = Get-DynamicTarget -ChargePercent $chargeArg -CpuLoad $loadArg -Cap ([double]$Cap) -AutoAdjust ([bool]$AutoAdjust) -DataQuality $quality
   $Cache['Key'] = $key
   $Cache['Value'] = $value
   return [double]$value
@@ -812,14 +831,62 @@ function Write-RunningStatus {
     [double]$TargetWatts,
     [double]$Cap,
     [bool]$AutoAdjust,
-    [int]$CurrentMax
+    [int]$CurrentMax,
+    [int]$RecentSamples = -1
   )
+  $inv = [System.Globalization.CultureInfo]::InvariantCulture
+  $quality = Get-SensorReadingDataQuality -Reading $Reading
+  $qualityText = Get-SensorQualityText -Quality $quality
+  $dischargeKnown = Test-SensorReadingKnown -Reading $Reading -Name 'DischargeWatts'
+  $remainingKnown = Test-SensorReadingKnown -Reading $Reading -Name 'RemainingWh'
+  $chargeKnown = Test-SensorReadingKnown -Reading $Reading -Name 'ChargePercent'
+  $cpuKnown = Test-SensorReadingKnown -Reading $Reading -Name 'CpuLoad'
+  $powerKnown = Test-SensorReadingKnown -Reading $Reading -Name 'PowerOnline'
+  $powerText = if ($quality -eq 'NoBattery') { '无电池' }
+    elseif ($powerKnown) { if ([bool](Get-SensorReadingPropertyValue -Object $Reading -Name 'PowerOnline')) { '插电' } else { '电池' } }
+    else { '未知' }
+
+  $dischargeText = if ($dischargeKnown -and $null -ne (Get-SensorReadingPropertyValue -Object $Reading -Name 'DischargeWatts')) {
+    ([double](Get-SensorReadingPropertyValue -Object $Reading -Name 'DischargeWatts')).ToString('0.#', $inv) + ' W'
+  } else { '未知' }
+  $hasAverage = if ($RecentSamples -ge 0) { $RecentSamples -gt 0 } else { $AverageWatts -gt 0.0 }
+  $averageText = if ($hasAverage) { ([double]$AverageWatts).ToString('N1', $inv) + ' W' } else { '暂无' }
+  $cpuText = if ($cpuKnown -and $null -ne (Get-SensorReadingPropertyValue -Object $Reading -Name 'CpuLoad')) {
+    ([double](Get-SensorReadingPropertyValue -Object $Reading -Name 'CpuLoad')).ToString('0.#', $inv) + '%'
+  } else { '未知' }
+  $chargeText = if ($chargeKnown -and $null -ne (Get-SensorReadingPropertyValue -Object $Reading -Name 'ChargePercent')) {
+    ([double](Get-SensorReadingPropertyValue -Object $Reading -Name 'ChargePercent')).ToString('0.#', $inv) + '%'
+  } else { '未知' }
+  $remainingText = if ($remainingKnown -and $null -ne (Get-SensorReadingPropertyValue -Object $Reading -Name 'RemainingWh')) {
+    ([double](Get-SensorReadingPropertyValue -Object $Reading -Name 'RemainingWh')).ToString('0.#', $inv) + ' Wh'
+  } else { '未知' }
+  $batteryText = if ($chargeKnown -and $remainingKnown) { "$chargeText（约 $remainingText）" }
+    else { "$chargeText（剩余容量 $remainingText）" }
+
   $estimate = '无法估算'
-  if ($AverageWatts -gt 0.5) {
-    $estimate = '{0:N1} 小时' -f ($Reading.RemainingWh / $AverageWatts)
+  if ($hasAverage -and $remainingKnown -and [double]$AverageWatts -gt 0.5 -and $null -ne (Get-SensorReadingPropertyValue -Object $Reading -Name 'RemainingWh')) {
+    $remainingValue = [double](Get-SensorReadingPropertyValue -Object $Reading -Name 'RemainingWh')
+    if ($remainingValue -ge 0) { $estimate = ($remainingValue / [double]$AverageWatts).ToString('N1', $inv) + ' 小时' }
   }
-  $modeText = if ($AutoAdjust) { "开启（上限 $($Cap.ToString('0.#')) W）" } else { "关闭（固定目标 $($Cap.ToString('0.#')) W）" }
-  $body = "状态：运行中`r`n控制：仅命令开关（无自动启停）`r`n自动调节：$modeText`r`n当前放电功率：$($Reading.DischargeWatts) W`r`n30秒平均功率：$($AverageWatts.ToString('N1')) W`r`n当前目标：$($TargetWatts.ToString('N1')) W（软上限 $($Cap.ToString('0.#')) W）`r`nCPU最大状态：$CurrentMax%（睿频关闭，EPP $EppValue）`r`nCPU负载：$($Reading.CpuLoad)%`r`n剩余电量：$($Reading.ChargePercent)%（约 $($Reading.RemainingWh) Wh）`r`n按平均功率估算续航：$estimate"
+  $modeText = if ($AutoAdjust) { "开启（上限 $($Cap.ToString('0.#', $inv)) W）" } else { "关闭（固定目标 $($Cap.ToString('0.#', $inv)) W）" }
+  $lines = New-Object 'System.Collections.Generic.List[string]'
+  $lines.Add('状态：运行中')
+  $lines.Add('控制：仅命令开关（无自动启停）')
+  $lines.Add("自动调节：$modeText")
+  $lines.Add("数据质量：$qualityText")
+  $lines.Add("供电状态：$powerText（仅显示）")
+  $lines.Add("当前放电功率：$dischargeText")
+  $lines.Add("30秒平均功率：$averageText")
+  $lines.Add("当前目标：$($TargetWatts.ToString('N1', $inv)) W（软上限 $($Cap.ToString('0.#', $inv)) W）")
+  $lines.Add("CPU最大状态：$CurrentMax%（睿频关闭，EPP $EppValue）")
+  $lines.Add("CPU负载：$cpuText")
+  $lines.Add("剩余电量：$batteryText")
+  $lines.Add("按平均功率估算续航：$estimate")
+  if ($quality -ne 'Normal') {
+    $detailText = Get-SensorMissingFieldsDisplayText -Reading $Reading
+    if (-not [string]::IsNullOrWhiteSpace($detailText)) { $lines.Add("数据说明：$detailText") }
+  }
+  $body = $lines -join "`r`n"
   $cacheKey = Get-StatusCacheKey -Path $StatusPath
   if ($script:LastRunningStatusBodies.ContainsKey($cacheKey) -and
       [string]$script:LastRunningStatusBodies[$cacheKey] -eq $body -and
@@ -1181,15 +1248,13 @@ function Start-Worker {
       return
     }
 
-    $reading = Get-BatteryReading
-    if ($null -eq $reading) {
-      $reading = [pscustomobject]@{ DischargeWatts = 0; RemainingWh = 0; ChargePercent = 100; CpuLoad = 0 }
-    }
+    $sensorState = New-SensorQualityState
+    $reading = Get-ManagedBatteryReading -SensorState $sensorState -Reading (Get-BatteryReading) -NowUtc ([DateTime]::UtcNow)
 
     $control = Read-ControlSettings
     $cap = [double]$control.MaximumTargetWatts
     $autoAdjust = [bool]$control.AutoAdjust
-    $target = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
+    $target = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust -DataQuality ([string]$reading.DataQuality)
     $workerInstanceId = [guid]::NewGuid().ToString('N')
     Clear-NotificationQueue -QueueDir $NotificationQueueDir
 
@@ -1215,6 +1280,11 @@ function Start-Worker {
         TargetWatts = $target
         MaximumTargetWatts = $cap
         AutoAdjust = $autoAdjust
+        DataQuality = [string]$reading.DataQuality
+        DataQualityText = [string]$reading.DataQualityText
+        DataQualitySuffix = [string]$reading.DataQualitySuffix
+        PowerOnlineKnown = [bool]$reading.PowerOnlineKnown
+        PowerOnline = if ($reading.PowerOnlineKnown) { [bool]$reading.PowerOnline } else { $null }
         AppliedConfigSchemaVersion = [int]$control.SchemaVersion
         AppliedConfigRevision = [int]$control.Revision
         ConfigAppliedAtUtc = $nowUtcText
@@ -1234,7 +1304,10 @@ function Start-Worker {
 
       Initialize-TrayIcon
       Write-Log "动态省电已生效：关闭睿频，EPP $EppValue，CPU初始上限 $InitialMaxCpu%，软上限$($cap)W，自动调节=$autoAdjust。托盘调节入口已显示。"
-      Send-NotificationRequest -Title '动态省电已开启' -Message "睿频已关闭，当前目标约 $($target.ToString('N1'))W，软上限$($cap.ToString('0.#'))W。" -QueueDir $NotificationQueueDir
+      if ($reading.DataQuality -ne 'Normal') {
+        Write-Log "启动时传感器状态：$($reading.DataQualityText)，保持 CPU 上限 $InitialMaxCpu%。"
+      }
+      Send-NotificationRequest -Title '动态省电已开启' -Message "睿频已关闭，当前目标约 $($target.ToString('N1', [System.Globalization.CultureInfo]::InvariantCulture))W，软上限$($cap.ToString('0.#', [System.Globalization.CultureInfo]::InvariantCulture))W。" -QueueDir $NotificationQueueDir
     }
     catch {
       $setupError = $_.Exception.Message
@@ -1255,7 +1328,9 @@ function Start-Worker {
   $lastSchemeCheckUtc = [DateTime]::UtcNow
   $lastStateSignature = Get-StateContentSignature -State $state
   $lastStateWriteUtc = [DateTime]::UtcNow
+  $lastLoggedQuality = [string]$reading.DataQuality
   $warnedCeiling = $false
+  $sampleLogFailureLogged = $false
 
   try {
     while ($true) {
@@ -1295,33 +1370,53 @@ function Start-Worker {
         }
       }
 
-      $reading = Get-BatteryReading
-      if ($null -eq $reading) {
-        $persist = Save-WorkerStateWhenNeeded -State $state -LastSignature $lastStateSignature -LastWriteUtc $lastStateWriteUtc -NowUtc ([DateTime]::UtcNow) -HeartbeatIntervalSeconds $HeartbeatWriteSeconds
-        $lastStateSignature = $persist.Signature
-        $lastStateWriteUtc = $persist.LastWriteUtc
-        Wait-WorkerInterval -Seconds 10
-        continue
+      $rawReading = Get-BatteryReading
+      $reading = Get-ManagedBatteryReading -SensorState $sensorState -Reading $rawReading -NowUtc ([DateTime]::UtcNow)
+      $quality = [string]$reading.DataQuality
+      $qualityChanged = ($quality -ne [string]$state.DataQuality)
+      $state.DataQuality = $quality
+      $state.DataQualityText = [string]$reading.DataQualityText
+      $state.DataQualitySuffix = [string]$reading.DataQualitySuffix
+      $state.PowerOnlineKnown = [bool]$reading.PowerOnlineKnown
+      $state.PowerOnline = if ($reading.PowerOnlineKnown) { [bool]$reading.PowerOnline } else { $null }
+
+      if ($quality -ne $lastLoggedQuality) {
+        $oldQualityText = Get-SensorQualityText -Quality $lastLoggedQuality
+        if ($quality -eq 'Normal') {
+          Write-Log "传感器状态：$oldQualityText → 正常，恢复反馈调节。"
+        }
+        else {
+          Write-Log "传感器状态：$oldQualityText → $($reading.DataQualityText)，保持 CPU 上限 $([int]$state.CurrentMax)%。"
+        }
+        $lastLoggedQuality = $quality
       }
 
-      if ($reading.DischargeWatts -gt 0) {
-        $recent.Add([double]$reading.DischargeWatts)
-        if ($recent.Count -gt 6) { $recent.RemoveAt(0) }
+      if ($quality -eq 'Normal') {
+        if ((Test-SensorReadingKnown -Reading $reading -Name 'DischargeWatts') -and
+            $null -ne (Get-SensorReadingPropertyValue -Object $reading -Name 'DischargeWatts') -and
+            [double](Get-SensorReadingPropertyValue -Object $reading -Name 'DischargeWatts') -gt 0) {
+          $recent.Add([double](Get-SensorReadingPropertyValue -Object $reading -Name 'DischargeWatts'))
+          if ($recent.Count -gt 6) { $recent.RemoveAt(0) }
+        }
+        else {
+          $recent.Clear()
+        }
+      }
+      elseif ($quality -eq 'Partial' -or $quality -eq 'Unavailable') {
+        # 单次异常跳过并保留历史样本；连续2次异常或数据过期时才清空。
+        if ([bool](Get-SensorReadingPropertyValue -Object $reading -Name 'ClearRecent')) { $recent.Clear() }
       }
       else {
-        # 无放电数据时清空旧样本，仅保持当前CPU上限，不自动启停。
+        # 插电无放电、无电池或过期时清空旧样本，保持当前 CPU 上限，不自动启停。
         $recent.Clear()
       }
 
       $now = Get-Date
-      $adjustDue = ($recent.Count -ge 6 -and (($now - $lastAdjust).TotalSeconds -ge $AdjustSeconds))
+      $adjustDue = ($quality -eq 'Normal' -and $recent.Count -ge 6 -and (($now - $lastAdjust).TotalSeconds -ge $AdjustSeconds))
       $statusDue = ((($now - $lastStatus).TotalSeconds -ge $StatusRefreshSeconds))
-      $target = $null
-      if ($configUpdate.ControlChanged -or $adjustDue -or $statusDue) {
-        $target = Get-CachedDynamicTarget -Cache $targetCache -Reading $reading -Cap $cap -AutoAdjust $autoAdjust
-      }
+      $target = Get-CachedDynamicTarget -Cache $targetCache -Reading $reading -Cap $cap -AutoAdjust $autoAdjust
 
-      if ($configUpdate.ControlChanged) {
+      if ($configUpdate.ControlChanged -or $qualityChanged) {
         $state.TargetWatts = [double]$target
       }
 
@@ -1329,11 +1424,13 @@ function Start-Worker {
         $average = ($recent | Measure-Object -Average).Average
         $oldMax = [int]$state.CurrentMax
         $newMax = $oldMax
+        $chargeValue = [double](Get-SensorReadingPropertyValue -Object $reading -Name 'ChargePercent')
+        $loadValue = [double](Get-SensorReadingPropertyValue -Object $reading -Name 'CpuLoad')
 
         if (($average -gt ($target + 0.5) -or $average -gt $cap) -and $oldMax -gt $MinimumMaxCpu) {
           $newMax = [math]::Max($MinimumMaxCpu, $oldMax - 5)
         }
-        elseif ($average -lt ($target - 1.5) -and $reading.CpuLoad -ge 55 -and $oldMax -lt $MaximumMaxCpu) {
+        elseif ($average -lt ($target - 1.5) -and $loadValue -ge 55 -and $oldMax -lt $MaximumMaxCpu) {
           # 仅在CPU确实繁忙且功耗有余量时增加资源，轻载不盲目提高频率。
           $newMax = [math]::Min($MaximumMaxCpu, $oldMax + 3)
         }
@@ -1341,7 +1438,7 @@ function Start-Worker {
         if ($newMax -ne $oldMax) {
           Set-SaverCpuLimit -SaverGuid $state.SaverSchemeGuid -MaxCpu $newMax
           $state.CurrentMax = $newMax
-          Write-Log ("电量{0}%，负载{1}%，平均放电{2:N1}W，目标{3:N1}W，CPU上限{4}%→{5}%。" -f $reading.ChargePercent, $reading.CpuLoad, $average, $target, $oldMax, $newMax)
+          Write-Log ("电量{0}%，负载{1}%，平均放电{2:N1}W，目标{3:N1}W，CPU上限{4}%→{5}%。" -f $chargeValue, $loadValue, $average, $target, $oldMax, $newMax)
         }
         elseif ($average -gt $cap -and $oldMax -le $MinimumMaxCpu -and -not $warnedCeiling) {
           Write-Log ("CPU已到下限，平均放电仍约{0:N1}W，超过软上限{1}W。未自动关闭程序或调整亮度。" -f $average, $cap)
@@ -1358,9 +1455,24 @@ function Start-Worker {
 
       if ($statusDue) {
         $statusAverage = 0.0
-        if ($recent.Count -gt 0) { $statusAverage = ($recent | Measure-Object -Average).Average }
-        Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts ([double]$target) -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax) | Out-Null
+        $statusSamples = $recent.Count
+        if ($statusSamples -gt 0) { $statusAverage = ($recent | Measure-Object -Average).Average }
+        Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts ([double]$target) -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax) -RecentSamples $statusSamples | Out-Null
         $lastStatus = $now
+      }
+
+      $csvAverage = $null
+      if ($recent.Count -gt 0) { $csvAverage = ($recent | Measure-Object -Average).Average }
+      $csvWritten = Write-SensorSampleCsv -LogDir $LogDir -Reading $reading -AverageWatts $csvAverage -RecentSamples $recent.Count -TargetWatts ([double]$target) -CapWatts $cap -CurrentMax ([int]$state.CurrentMax)
+      if (-not $csvWritten) {
+        if (-not $sampleLogFailureLogged) {
+          try { Write-Log '采样记录 CSV 写入失败，将自动重试；不影响省电控制。' } catch { }
+          $sampleLogFailureLogged = $true
+        }
+      }
+      elseif ($sampleLogFailureLogged) {
+        try { Write-Log '采样记录 CSV 已恢复写入。' } catch { }
+        $sampleLogFailureLogged = $false
       }
 
       $persist = Save-WorkerStateWhenNeeded -State $state -LastSignature $lastStateSignature -LastWriteUtc $lastStateWriteUtc -NowUtc ([DateTime]::UtcNow) -HeartbeatIntervalSeconds $HeartbeatWriteSeconds
