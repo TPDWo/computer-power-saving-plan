@@ -12,7 +12,9 @@ param(
   [Parameter(DontShow = $true)]
   [switch]$ShowOnStart,
   [Parameter(DontShow = $true)]
-  [switch]$UiLaunchRequested
+  [switch]$UiLaunchRequested,
+  [Parameter(DontShow = $true)]
+  [switch]$StatusProbe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,6 +51,24 @@ $UiMutexName = 'Local\PowerSavingPlan.UiWindow'
 $watts = $script:WattsDefault
 $autoAdjust = $true
 $isCustom = $false
+
+if ($StatusProbe) {
+  # 无窗口状态探针：供自动化测试核对首启与运行态文案，不创建任何 WPF 控件。
+  $probeSettings = Read-PowerSettingsFile -Path $SettingsPath
+  $probeStateExists = Test-Path -LiteralPath $StatePath
+  $probeState = $null
+  if ($probeStateExists) {
+    try { $probeState = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $probeState = $null }
+  }
+  $probeAlive = $false
+  if ($null -ne $probeState) { $probeAlive = Test-PowerSettingsWorkerAlive -State $probeState }
+  $probeResult = Get-PowerSettingsReceiptStatus -Settings $probeSettings -State $probeState -StateExists $probeStateExists -WorkerAlive $probeAlive
+  Write-Output ('SETTINGS_EXISTS=' + [bool]$probeSettings.FileExists)
+  Write-Output ('WORKER_ALIVE=' + [bool]$probeAlive)
+  Write-Output ('STATUS=' + [string]$probeResult.Status)
+  Write-Output ('TEXT=' + [string]$probeResult.Text)
+  exit 0
+}
 
 function Write-SignalFile {
   param([string]$Path, [string]$Content)

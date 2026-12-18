@@ -26,6 +26,7 @@ $tests = @(
   'TestInstallMaintenance.ps1',
   'TestPathSeparationAndMigration.ps1',
   'TestFullReviewRegression.ps1',
+  'TestStatusProbe.ps1',
   'TestLauncher.ps1'
 )
 

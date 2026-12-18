@@ -17,3 +17,11 @@ logs/sensor-samples.old.csv
 # 本地构建与打包输出，不纳入版本备份
 build/stage/
 build/dist/
+# 中文旧版运行数据与个人文件，避免再次误提交
+功耗设置.json
+联动设置.json
+运行状态.json
+电源方案事务.json
+日志/
+自动化配置备份_*.json
+调整功耗.lnk
