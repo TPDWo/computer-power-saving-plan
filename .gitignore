@@ -1,15 +1,19 @@
 # 运行时临时状态，不纳入版本备份
-运行状态.json
-电源方案事务.json
-控制算法记忆.json
-停止省电.request
-联动重新开始.request
-界面主机.ready
-显示功耗窗口.request
-通知队列/
+state.json
+power-plan-transaction.json
+control-memory.json
+stop-power-saving.request
+linkage-rearm.request
+ui-host.ready
+show-power-window.request
+notification-queue/
 *.tmp.*
 *.tmp.*.bak
-日志/当前状态.txt
-日志/省电日志_旧.txt
-日志/采样记录.csv
-日志/采样记录_旧.csv
+logs/current-status.txt
+logs/power-saving.old.log
+logs/sensor-samples.csv
+logs/sensor-samples.old.csv
+
+# 本地构建与打包输出，不纳入版本备份
+build/stage/
+build/dist/
