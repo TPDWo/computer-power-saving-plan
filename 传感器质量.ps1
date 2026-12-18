@@ -115,6 +115,11 @@ function Get-RuntimeStatusText {
   if ($null -ne $basePowerFlag -and [bool]$basePowerFlag) {
     $suffixes.Add('基础功耗超限')
   }
+  $linkageMode = [string](Get-SensorReadingPropertyValue -Object $State -Name 'LinkageMode')
+  $linkagePhase = [string](Get-SensorReadingPropertyValue -Object $State -Name 'LinkagePhase')
+  if ($linkageMode -eq 'Toolbox' -and $linkagePhase -eq 'WaitingStable') {
+    $suffixes.Add('联动等待稳定')
+  }
   if ($suffixes.Count -eq 0) { return $base }
   return ($base + ' · ' + ($suffixes -join ' · '))
 }

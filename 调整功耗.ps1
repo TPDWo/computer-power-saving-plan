@@ -20,8 +20,10 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '通知功能.ps1')
 . (Join-Path $PSScriptRoot '传感器质量.ps1')
 . (Join-Path $PSScriptRoot '窗口布局.ps1')
+. (Join-Path $PSScriptRoot '联动模式.ps1')
 
 $SettingsPath = Join-Path $PSScriptRoot '功耗设置.json'
+$LinkageSettingsPath = Join-Path $PSScriptRoot '联动设置.json'
 $LogoPath = Join-Path $PSScriptRoot '功耗图标.png'
 $StatePath = Join-Path $PSScriptRoot '运行状态.json'
 $SignalPath = Join-Path $PSScriptRoot '显示功耗窗口.request'
@@ -166,6 +168,8 @@ else {
   $autoAdjust = $true
   $isCustom = $false
 }
+$script:InitialLinkageResult = Read-LinkageSettingsFile -Path $LinkageSettingsPath
+$selectedLinkageMode = if ($script:InitialLinkageResult.Success) { [string]$script:InitialLinkageResult.Mode } else { $script:LinkageModeManual }
 
 $personalize = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue
 $lightTheme = $null -eq $personalize -or $personalize.AppsUseLightTheme -ne 0
@@ -395,7 +399,19 @@ $xaml = @"
         </Grid>
       </Border>
 
-      <Border x:Name="CustomPanel" Grid.Row="4" Margin="0,10,0,0"
+      <Border x:Name="LinkageCard" Grid.Row="4" Margin="0,12,0,0" Padding="14,11" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
+        <StackPanel>
+          <TextBlock Text="运行模式" FontSize="13" FontWeight="SemiBold"/>
+          <TextBlock x:Name="LinkageHint" Margin="0,3,0,0" FontSize="11" Foreground="$secondaryBrush" TextWrapping="Wrap" Text="仅使用 -On / -Off 控制，不读取供电状态；外部切走方案时重新应用。"/>
+          <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+            <RadioButton x:Name="ModeManualRadio" Content="纯手动" GroupName="LinkageMode" Margin="0,0,16,0" FontSize="12" Foreground="$textBrush" Cursor="Hand" IsChecked="True"/>
+            <RadioButton x:Name="ModeToolboxRadio" Content="工具箱联动" GroupName="LinkageMode" FontSize="12" Foreground="$textBrush" Cursor="Hand"/>
+          </StackPanel>
+          <TextBlock x:Name="LinkageModeStatus" Margin="0,6,0,0" FontSize="10" Foreground="$secondaryBrush" TextWrapping="Wrap" Text="当前设置：纯手动（下次开启生效）"/>
+        </StackPanel>
+      </Border>
+
+      <Border x:Name="CustomPanel" Grid.Row="5" Margin="0,10,0,0"
               Padding="10,9" CornerRadius="7" Background="$windowBrush" BorderBrush="$borderBrush" BorderThickness="1"
               Visibility="Collapsed">
         <Grid>
@@ -443,6 +459,11 @@ $customAccept = $window.FindName('CustomAccept')
 $customError = $window.FindName('CustomError')
 $autoCard = $window.FindName('AutoCard')
 $autoToggle = $window.FindName('AutoToggle')
+$linkageCard = $window.FindName('LinkageCard')
+$linkageHint = $window.FindName('LinkageHint')
+$modeManualRadio = $window.FindName('ModeManualRadio')
+$modeToolboxRadio = $window.FindName('ModeToolboxRadio')
+$linkageModeStatus = $window.FindName('LinkageModeStatus')
 $footerGrid = $window.FindName('FooterGrid')
 $saveButton = $window.FindName('SaveButton')
 $cancelButton = $window.FindName('CancelButton')
@@ -458,6 +479,9 @@ $window.Add_SourceInitialized({
 })
 $script:selectedWatts = $watts
 $script:customMode = $isCustom
+$script:selectedLinkageMode = $selectedLinkageMode
+$script:savedLinkageMode = $selectedLinkageMode
+$script:LinkageLoadErrorMessage = if ($script:InitialLinkageResult.Success) { '' } else { [string]$script:InitialLinkageResult.ErrorMessage }
 $script:CurrentConfigResult = $script:InitialConfigResult
 $script:PendingSaveActive = $false
 $script:PendingSaveTimedOut = $false
@@ -471,6 +495,9 @@ $customWatts.MaxLength = $script:WattsMaxTextLength
 $wattSlider.Value = [math]::Max(12, [math]::Min(24, $watts))
 $autoToggle.IsChecked = $autoAdjust
 $customWatts.Text = Format-Watts $watts
+if ($script:selectedLinkageMode -eq $script:LinkageModeToolbox) { $modeToolboxRadio.IsChecked = $true }
+else { $modeManualRadio.IsChecked = $true }
+$linkageHint.Text = Get-LinkageModeHint -Mode $script:selectedLinkageMode
 $script:LoadingSettings = $false
 
 function Update-Display {
@@ -519,6 +546,80 @@ function Load-PowerSettingsFromDisk {
   return $result
 }
 
+function Load-LinkageSettingsFromDisk {
+  $result = Read-LinkageSettingsFile -Path $LinkageSettingsPath
+  $mode = if ($result.Success) { [string]$result.Mode } else { $script:LinkageModeManual }
+  $script:LinkageLoadErrorMessage = if ($result.Success) { '' } else { [string]$result.ErrorMessage }
+  $script:LoadingSettings = $true
+  try {
+    $script:selectedLinkageMode = $mode
+    $script:savedLinkageMode = $mode
+    if ($mode -eq $script:LinkageModeToolbox) { $modeToolboxRadio.IsChecked = $true }
+    else { $modeManualRadio.IsChecked = $true }
+    $linkageHint.Text = Get-LinkageModeHint -Mode $mode
+    if (-not $result.Success) {
+      $linkageModeStatus.Text = '联动设置无效，已按纯手动处理：' + [string]$result.ErrorMessage
+    }
+    else {
+      $linkageModeStatus.Text = '当前设置：' + (Get-LinkageModeLabel -Mode $mode) + '（下次开启生效）'
+    }
+  }
+  finally {
+    $script:LoadingSettings = $false
+  }
+  return $result
+}
+
+function Get-StateLinkageMode {
+  param([AllowNull()][object]$State)
+  if ($null -eq $State) { return $script:LinkageModeManual }
+  $prop = $State.PSObject.Properties['AppliedLinkageMode']
+  if ($null -eq $prop -or $null -eq $prop.Value) { return $script:LinkageModeManual }
+  $normalized = ConvertTo-LinkageMode -Mode $prop.Value
+  if ($null -eq $normalized) { return $script:LinkageModeManual }
+  return [string]$normalized
+}
+
+function Set-LinkageStatusText {
+  param([string]$Text)
+  $newText = [string]$Text
+  if ($linkageModeStatus.Text -eq $newText) { return }
+  $linkageModeStatus.Text = $newText
+  if ($window.IsVisible -and -not $script:isClosing) {
+    Request-MenuLayoutRefresh
+  }
+}
+
+function Update-LinkageModeDisplay {
+  param([AllowNull()][object]$Snapshot)
+  if (-not [string]::IsNullOrWhiteSpace($script:LinkageLoadErrorMessage)) {
+    Set-LinkageStatusText -Text ('联动设置无效，已按纯手动处理：' + $script:LinkageLoadErrorMessage)
+    return
+  }
+  $selectedLabel = Get-LinkageModeLabel -Mode $script:selectedLinkageMode
+  $savedLabel = Get-LinkageModeLabel -Mode $script:savedLinkageMode
+  $unsaved = ($script:selectedLinkageMode -ne $script:savedLinkageMode)
+  if ($null -ne $Snapshot -and $Snapshot.ReadOk -and $Snapshot.WorkerAlive -and $null -ne $Snapshot.State) {
+    $appliedMode = Get-StateLinkageMode -State $Snapshot.State
+    $appliedLabel = Get-LinkageModeLabel -Mode $appliedMode
+    if ($unsaved) {
+      Set-LinkageStatusText -Text ('已修改未保存：' + $selectedLabel + '（后台当前：' + $appliedLabel + '）')
+    }
+    elseif ($appliedMode -eq $script:selectedLinkageMode) {
+      Set-LinkageStatusText -Text ('后台已生效：' + $selectedLabel)
+    }
+    else {
+      Set-LinkageStatusText -Text ('已保存，等待后台应用：' + $selectedLabel + '（后台当前：' + $appliedLabel + '）')
+    }
+  }
+  elseif ($unsaved) {
+    Set-LinkageStatusText -Text ('已修改未保存：' + $selectedLabel + '（下次开启生效）')
+  }
+  else {
+    Set-LinkageStatusText -Text ('当前设置：' + $savedLabel + '（下次开启生效）')
+  }
+}
+
 function Get-UiRuntimeSnapshot {
   $exists = Test-Path -LiteralPath $StatePath
   $stateObject = $null
@@ -563,6 +664,7 @@ function Update-ConfigStatusDisplay {
   elseif (-not $script:PendingSaveActive) {
     Set-RuntimeStatusText -Text '省电未运行，设置将在下次开启时使用'
   }
+  Update-LinkageModeDisplay -Snapshot $snapshot
 
   if ($null -eq $script:CurrentConfigResult) {
     $script:CurrentConfigResult = Read-PowerSettingsFile -Path $SettingsPath
@@ -580,6 +682,21 @@ function Update-ConfigStatusDisplay {
   $statusText = [string]$statusResult.Text
   if ($script:PendingSaveActive -and $statusResult.Status -eq 'Idle' -and $snapshot.Exists -and -not $snapshot.WorkerAlive) {
     $statusText = '省电已停止，设置将在下次开启时生效'
+  }
+  $linkagePending = $false
+  if ($snapshot.ReadOk -and $snapshot.WorkerAlive -and $null -ne $snapshot.State) {
+    $appliedForPending = Get-StateLinkageMode -State $snapshot.State
+    if ($appliedForPending -ne $script:selectedLinkageMode) { $linkagePending = $true }
+  }
+  if ($script:PendingSaveActive -and $linkagePending) {
+    if ($waitSeconds -ge $script:PendingSaveTimeoutSeconds) {
+      $statusText = '等待后台应用运行模式（设置已保存，可稍后重新打开查看）'
+      $statusResult = [pscustomobject]@{ Status = 'Timeout'; Text = $statusText }
+    }
+    elseif ($statusResult.Status -eq 'Applied' -or $statusResult.Status -eq 'Waiting') {
+      $statusText = '已保存，等待后台应用运行模式…'
+      $statusResult = [pscustomobject]@{ Status = 'Waiting'; Text = $statusText }
+    }
   }
   Set-ConfigStatusText -Text $statusText
 
@@ -655,6 +772,8 @@ function Set-CompactLayout {
     $wattSection.Margin = [System.Windows.Thickness]::new(8.0, 8.0, 8.0, 0.0)
     $autoCard.Margin = [System.Windows.Thickness]::new(0.0, 8.0, 0.0, 0.0)
     $autoCard.Padding = [System.Windows.Thickness]::new(10.0, 9.0, 10.0, 9.0)
+    $linkageCard.Margin = [System.Windows.Thickness]::new(0.0, 8.0, 0.0, 0.0)
+    $linkageCard.Padding = [System.Windows.Thickness]::new(10.0, 9.0, 10.0, 9.0)
     $customPanel.Margin = [System.Windows.Thickness]::new(0.0, 8.0, 0.0, 0.0)
     $footerGrid.Margin = [System.Windows.Thickness]::new(0.0, 8.0, 0.0, 0.0)
   }
@@ -666,6 +785,8 @@ function Set-CompactLayout {
     $wattSection.Margin = [System.Windows.Thickness]::new(14.0, 12.0, 14.0, 0.0)
     $autoCard.Margin = [System.Windows.Thickness]::new(0.0, 12.0, 0.0, 0.0)
     $autoCard.Padding = [System.Windows.Thickness]::new(14.0, 11.0, 14.0, 11.0)
+    $linkageCard.Margin = [System.Windows.Thickness]::new(0.0, 12.0, 0.0, 0.0)
+    $linkageCard.Padding = [System.Windows.Thickness]::new(14.0, 11.0, 14.0, 11.0)
     $customPanel.Margin = [System.Windows.Thickness]::new(0.0, 10.0, 0.0, 0.0)
     $footerGrid.Margin = [System.Windows.Thickness]::new(0.0, 12.0, 0.0, 0.0)
   }
@@ -895,6 +1016,24 @@ $script:ConfigStatusTimer.Add_Tick({
   }
 })
 
+function Set-LinkageSelectionFromUi {
+  param([string]$Mode)
+  $normalized = ConvertTo-LinkageMode -Mode $Mode
+  if ($null -eq $normalized) { return }
+  $script:selectedLinkageMode = $normalized
+  $linkageHint.Text = Get-LinkageModeHint -Mode $normalized
+  Request-MenuLayoutRefresh
+  Update-LinkageModeDisplay -Snapshot (Get-UiRuntimeSnapshot)
+}
+$modeManualRadio.Add_Checked({
+  if ($script:LoadingSettings -or $modeManualRadio.IsChecked -ne $true) { return }
+  Set-LinkageSelectionFromUi -Mode $script:LinkageModeManual
+})
+$modeToolboxRadio.Add_Checked({
+  if ($script:LoadingSettings -or $modeToolboxRadio.IsChecked -ne $true) { return }
+  Set-LinkageSelectionFromUi -Mode $script:LinkageModeToolbox
+})
+
 $wattSlider.Add_ValueChanged({
   if ($script:LoadingSettings) { return }
   # 移动滑块会放弃尚未确认的自定义输入。
@@ -1072,6 +1211,9 @@ $saveButton.Add_Click({
   }
   try {
     $null = Save-PowerSettings
+    $null = Save-LinkageSettingsFile -Path $LinkageSettingsPath -Mode $script:selectedLinkageMode
+    $script:savedLinkageMode = $script:selectedLinkageMode
+    $script:LinkageLoadErrorMessage = ''
   }
   catch {
     Set-ConfigStatusText -Text ('保存失败：' + $_.Exception.Message)
@@ -1245,8 +1387,14 @@ if ($ValidateOnly) {
       $menuScroll.HorizontalScrollBarVisibility -ne [System.Windows.Controls.ScrollBarVisibility]::Auto) {
     throw '滚动容器未设置为按需显示滚动条。'
   }
-  if ([System.Windows.Controls.Grid]::GetRow($customPanel) -ne 4 -or $customPanel.Margin.Top -lt 0 -or $customPanel.Margin.Left -lt 0) {
-    throw '自定义功耗面板仍在悬浮负边距布局中。'
+  if ([System.Windows.Controls.Grid]::GetRow($linkageCard) -ne 4 -or [System.Windows.Controls.Grid]::GetRow($customPanel) -ne 5 -or $customPanel.Margin.Top -lt 0 -or $customPanel.Margin.Left -lt 0) {
+    throw '运行模式卡片或自定义功耗面板的行布局不正确。'
+  }
+  if ($null -eq $modeManualRadio -or $null -eq $modeToolboxRadio -or $null -eq $linkageHint -or $null -eq $linkageModeStatus) {
+    throw '运行模式卡片控件未正确加载。'
+  }
+  if ([string]$modeManualRadio.Content -ne '纯手动' -or [string]$modeToolboxRadio.Content -ne '工具箱联动') {
+    throw '运行模式选项文案不正确。'
   }
 
   $scenario1080 = Assert-SyntheticMenuLayout -Name '1080p 100%' -Left 0 -Top 0 -Width 1920 -Height 1040 -DpiX 96 -DpiY 96 -ExpectMode Normal
@@ -1254,7 +1402,7 @@ if ($ValidateOnly) {
   if ([math]::Abs($scenario4k.Dip.Width - 2560.0) -gt 0.01) { throw '4K 150% DPI 工作区换算不正确。' }
   $scenarioNegative = Assert-SyntheticMenuLayout -Name '左侧副屏 125%' -Left -1920 -Top 0 -Width 1920 -Height 1040 -DpiX 120 -DpiY 120 -ExpectMode Normal
   if ($scenarioNegative.Dip.Left -ge 0) { throw '负坐标副屏工作区未正确换算。' }
-  $null = Assert-SyntheticMenuLayout -Name '480x360 小工作区' -Left 0 -Top 0 -Width 480 -Height 360 -DpiX 96 -DpiY 96 -ExpectMode Shrink
+  $null = Assert-SyntheticMenuLayout -Name '480x440 小工作区' -Left 0 -Top 0 -Width 480 -Height 440 -DpiX 96 -DpiY 96 -ExpectMode Shrink
   $tiny = Assert-SyntheticMenuLayout -Name '320x240 极小工作区' -Left 0 -Top 0 -Width 320 -Height 240 -DpiX 96 -DpiY 96 -ExpectMode Compact
   if (-not $tiny.Metrics.NeedsVerticalScroll) { throw '极小工作区未启用垂直滚动。' }
   if ($tiny.Metrics.NeedsHorizontalScroll) { throw '320x240 工作区不应出现横向滚动。' }
@@ -1291,6 +1439,37 @@ if ($ValidateOnly) {
   if ($basePowerRuntimeText -ne '当前目标 15.5 W · CPU 上限 20% · 基础功耗超限') { throw '基础功耗超限后缀未正确拼接到运行状态文案。' }
   $combinedRuntimeText = Get-RuntimeStatusText -State ([pscustomobject]@{ TargetWatts = 15.5; CurrentMax = 20; DataQuality = 'PluggedNoDischarge'; DataQualitySuffix = '插电中，无放电数据'; BasePowerExceedsLimit = $true })
   if ($combinedRuntimeText -ne '当前目标 15.5 W · CPU 上限 20% · 插电中，无放电数据 · 基础功耗超限') { throw '异常传感器与基础功耗超限后缀组合不正确。' }
+  $linkageWaitingText = Get-RuntimeStatusText -State ([pscustomobject]@{ TargetWatts = 15.5; CurrentMax = 60; LinkageMode = 'Toolbox'; LinkagePhase = 'WaitingStable' })
+  if ($linkageWaitingText -ne '当前目标 15.5 W · CPU 上限 60% · 联动等待稳定') { throw '联动等待状态后缀未正确拼接到运行状态文案。' }
+  $linkageActiveText = Get-RuntimeStatusText -State ([pscustomobject]@{ TargetWatts = 15.5; CurrentMax = 60; LinkageMode = 'Toolbox'; LinkagePhase = 'Active' })
+  if ($linkageActiveText -ne '当前目标 15.5 W · CPU 上限 60%') { throw '联动反馈控制阶段不应追加等待后缀。' }
+  $manualWaitingText = Get-RuntimeStatusText -State ([pscustomobject]@{ TargetWatts = 15.5; CurrentMax = 60; LinkageMode = 'Manual'; LinkagePhase = 'WaitingStable' })
+  if ($manualWaitingText -ne '当前目标 15.5 W · CPU 上限 60%') { throw '纯手动模式不应追加联动等待后缀。' }
+  if ((Get-LinkageModeLabel -Mode 'Toolbox') -ne '工具箱联动' -or (Get-LinkageModeLabel -Mode 'Manual') -ne '纯手动') { throw '运行模式中文标签不正确。' }
+  if ((Get-StateLinkageMode -State ([pscustomobject]@{ AppliedLinkageMode = 'Toolbox' })) -ne 'Toolbox') { throw '未按后台实际生效值解析联动模式。' }
+  if ((Get-StateLinkageMode -State ([pscustomobject]@{ CurrentMax = 60 })) -ne 'Manual') { throw '旧运行状态缺少联动字段时未按纯手动处理。' }
+  $missingLinkagePath = Join-Path $env:TEMP ('联动设置缺失_' + [guid]::NewGuid().ToString('N') + '.json')
+  $missingLinkage = Read-LinkageSettingsFile -Path $missingLinkagePath
+  if (-not $missingLinkage.Success -or -not $missingLinkage.IsDefault -or $missingLinkage.FileExists -or $missingLinkage.Mode -ne 'Manual') {
+    throw '联动设置缺失时未回退为纯手动默认值。'
+  }
+  $testLinkagePath = Join-Path $env:TEMP ('联动设置自测_' + [guid]::NewGuid().ToString('N') + '.json')
+  try {
+    $savedLinkage = Save-LinkageSettingsFile -Path $testLinkagePath -Mode 'Toolbox'
+    if ($savedLinkage.SchemaVersion -ne 1 -or $savedLinkage.Mode -ne 'Toolbox') { throw '联动模式保存对象不正确。' }
+    $readLinkage = Read-LinkageSettingsFile -Path $testLinkagePath
+    if (-not $readLinkage.Success -or $readLinkage.Mode -ne 'Toolbox' -or $readLinkage.SchemaVersion -ne 1) {
+      throw '联动模式保存后读取结果不正确。'
+    }
+    [System.IO.File]::WriteAllText($testLinkagePath, '{"SchemaVersion":1,"Mode":"Auto"}', (New-Object System.Text.UTF8Encoding($false)))
+    $badLinkage = Read-LinkageSettingsFile -Path $testLinkagePath
+    if ($badLinkage.Success -or $badLinkage.Mode -ne 'Manual' -or [string]::IsNullOrWhiteSpace($badLinkage.ErrorMessage)) {
+      throw '非法联动模式未回退为纯手动并返回错误说明。'
+    }
+  }
+  finally {
+    Remove-Item -LiteralPath $testLinkagePath -Force -ErrorAction SilentlyContinue
+  }
   $digitComposition = [System.Windows.Input.TextComposition]::new([System.Windows.Input.InputManager]::Current, $customWatts, '7')
   $digitArgs = [System.Windows.Input.TextCompositionEventArgs]::new([System.Windows.Input.Keyboard]::PrimaryDevice, $digitComposition)
   $digitArgs.RoutedEvent = [System.Windows.UIElement]::PreviewTextInputEvent
@@ -1402,7 +1581,7 @@ if ($ValidateOnly) {
 
   $customPanel.Visibility = 'Collapsed'
   $window.Close()
-  Write-Output '验证通过：多显示器和DPI适配（85%正常尺寸、70%最小缩放、紧凑布局与按需滚动、四边定位夹紧），输入框宽52，输入时不更新功耗，19.5W确认后可正确保存，统一瓦数校验会拦截非法、超范围及超小数位输入。'
+  Write-Output '验证通过：多显示器和DPI适配（85%正常尺寸、70%最小缩放、紧凑布局与按需滚动、四边定位夹紧），运行模式卡片与联动状态文案，输入框宽52，输入时不更新功耗，19.5W确认后可正确保存，统一瓦数校验会拦截非法、超范围及超小数位输入。'
   exit 0
 }
 if ($TrayHost) {
@@ -1421,6 +1600,7 @@ if ($TrayHost) {
     if ($script:isClosing) { return }
     if (-not $window.IsVisible) {
       [void](Load-PowerSettingsFromDisk)
+      [void](Load-LinkageSettingsFromDisk)
       Reset-ConfigSaveState
       Update-ConfigStatusDisplay
       $window.Show()
