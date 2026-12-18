@@ -11,8 +11,8 @@
 # 脚本会通知，但不会自动关闭程序或改变屏幕亮度。
 #
 # 执行程序：C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
-# 开启参数：-NoProfile -ExecutionPolicy Bypass -File "D:\My\电脑省电计划\电池省电计划.ps1" -On
-# 关闭参数：-NoProfile -ExecutionPolicy Bypass -File "D:\My\电脑省电计划\电池省电计划.ps1" -Off
+# 开启参数：-NoProfile -ExecutionPolicy Bypass -File "<当前项目目录>\电池省电计划.ps1" -On
+# 关闭参数：-NoProfile -ExecutionPolicy Bypass -File "<当前项目目录>\电池省电计划.ps1" -Off
 
 [CmdletBinding()]
 param(
@@ -30,6 +30,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '传感器质量.ps1')
 . (Join-Path $PSScriptRoot '控制算法.ps1')
 . (Join-Path $PSScriptRoot '联动模式.ps1')
+. (Join-Path $PSScriptRoot '界面启动.ps1')
 $PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $PlanName = '动态省电'
 $BoostGuid = 'be337238-0d82-4146-a960-4f3749d470c7'
@@ -295,7 +296,15 @@ function Update-WorkerConfigReceipt {
 
 function Open-PowerControlWindow {
   if (-not (Test-Path -LiteralPath $UiLauncherPath)) { return }
-  Start-Process -FilePath "$env:SystemRoot\System32\wscript.exe" -ArgumentList "`"$UiLauncherPath`"" -WindowStyle Hidden | Out-Null
+  try {
+    $launchMethod = Start-UserUiProcess -LauncherPath $UiLauncherPath -ProjectRoot $PSScriptRoot -Description '打开功耗调节窗口'
+    if ($launchMethod -eq 'ScheduledTask') {
+      Write-Log '桌面 Shell 启动功耗调节窗口失败，已通过当前用户最低权限任务计划启动。'
+    }
+  }
+  catch {
+    Write-Log "打开功耗调节窗口失败：$($_.Exception.Message)"
+  }
 }
 
 function Wait-WorkerInterval {
@@ -308,13 +317,11 @@ function Initialize-TrayIcon {
     throw "找不到预加载托盘启动器：$UiHostLauncherPath"
   }
   # 调节窗口只读写用户目录下的配置，不需要管理员权限。
-  # worker提权后通过桌面Shell启动，避免托盘界面也继承管理员权限，导致普通快捷方式/输入自动化与其存在权限隔离。
-  try {
-    Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList "`"$UiHostLauncherPath`"" | Out-Null
-  }
-  catch {
-    Write-Log "通过桌面Shell启动托盘失败，使用兼容启动方式：$($_.Exception.Message)"
-    Start-Process -FilePath "$env:SystemRoot\System32\wscript.exe" -ArgumentList "`"$UiHostLauncherPath`"" -WindowStyle Hidden | Out-Null
+  # worker 已提权，必须先通过桌面 Shell 或当前用户最低权限任务启动托盘；
+  # 两种安全方式都失败时直接报错并回滚，绝不回退为从管理员进程启动 wscript.exe。
+  $launchMethod = Start-UserUiProcess -LauncherPath $UiHostLauncherPath -ProjectRoot $PSScriptRoot -Description '预加载托盘界面'
+  if ($launchMethod -eq 'ScheduledTask') {
+    Write-Log '桌面 Shell 启动托盘失败，已通过当前用户最低权限任务计划启动托盘（未使用管理员权限）。'
   }
 }
 

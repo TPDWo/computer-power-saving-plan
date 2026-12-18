@@ -10,7 +10,9 @@ param(
   [Parameter(DontShow = $true)]
   [switch]$ShowRequest,
   [Parameter(DontShow = $true)]
-  [switch]$ShowOnStart
+  [switch]$ShowOnStart,
+  [Parameter(DontShow = $true)]
+  [switch]$UiLaunchRequested
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +23,16 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '传感器质量.ps1')
 . (Join-Path $PSScriptRoot '窗口布局.ps1')
 . (Join-Path $PSScriptRoot '联动模式.ps1')
+. (Join-Path $PSScriptRoot '界面启动.ps1')
+
+if (-not $ValidateOnly -and -not $AnimationSelfTest -and -not $UiLaunchRequested -and (Test-ProcessElevated)) {
+  $deElevatedLauncher = if ($TrayHost) { Join-Path $PSScriptRoot '启动功耗托盘.vbs' } else { Join-Path $PSScriptRoot '打开功耗调节.vbs' }
+  if (-not (Test-Path -LiteralPath $deElevatedLauncher)) {
+    throw "找不到界面启动器：$deElevatedLauncher"
+  }
+  $null = Start-UserUiProcess -LauncherPath $deElevatedLauncher -ProjectRoot $PSScriptRoot -Description '电脑省电计划界面（普通权限）'
+  exit 0
+}
 
 $SettingsPath = Join-Path $PSScriptRoot '功耗设置.json'
 $LinkageSettingsPath = Join-Path $PSScriptRoot '联动设置.json'
@@ -53,7 +65,7 @@ if ($ShowRequest) {
   }
   Exit-NamedMutex $trayProbe
   if (Test-Path -LiteralPath $StatePath) {
-    $arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -TrayHost -ShowOnStart"
+    $arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -TrayHost -ShowOnStart -UiLaunchRequested"
     Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -WindowStyle Hidden -ArgumentList $arguments | Out-Null
     exit 0
   }
@@ -1370,6 +1382,9 @@ if ($ValidateOnly) {
 
   $realMonitor = Get-MenuMonitorInfo -Mode 'Open'
   if ($null -eq $realMonitor -or $null -eq $realMonitor.WorkArea) { throw '无法获取当前显示器工作区。' }
+  if (((Get-UserUiLaunchCandidates) -join ',') -ne 'Explorer,ScheduledTask') {
+    throw '界面普通权限启动顺序不正确。'
+  }
   Update-MenuLayout -PositionMode 'BottomRight' -MonitorMode 'Open'
   $realMetrics = $script:currentLayoutMetrics
   if ($null -eq $realMetrics) { throw '未生成当前显示器布局计划。' }
