@@ -23,6 +23,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '功耗配置校验.ps1')
 . (Join-Path $PSScriptRoot '进程互斥锁.ps1')
+. (Join-Path $PSScriptRoot '文件原子写入.ps1')
 $PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $PlanName = '动态省电'
 $BoostGuid = 'be337238-0d82-4146-a960-4f3749d470c7'
@@ -59,8 +60,14 @@ $WorkerStopWaitSeconds = 12
 $script:WarnedSettings = @{}
 
 function Initialize-Files {
-  if (-not (Test-Path -LiteralPath $LogDir)) {
-    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+  try {
+    if (-not [System.IO.Directory]::Exists($LogDir)) {
+      [void][System.IO.Directory]::CreateDirectory($LogDir)
+    }
+    return $true
+  }
+  catch {
+    return $false
   }
 }
 
@@ -188,12 +195,32 @@ function Test-IsAdministrator {
 
 function Write-Log {
   param([string]$Message)
-  Initialize-Files
-  if ((Test-Path -LiteralPath $LogPath) -and ((Get-Item -LiteralPath $LogPath).Length -gt 2MB)) {
-    Move-Item -LiteralPath $LogPath -Destination $OldLogPath -Force
+  # 日志是诊断辅助，任何失败都不能阻断电源控制、worker 循环或恢复流程。
+  try {
+    if (-not (Initialize-Files)) { return }
+    $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+    try {
+      if ([System.IO.File]::Exists($LogPath) -and ((Get-Item -LiteralPath $LogPath -ErrorAction Stop).Length -gt 2MB)) {
+        try {
+          Move-Item -LiteralPath $LogPath -Destination $OldLogPath -Force -ErrorAction Stop
+        }
+        catch {
+          # 日志轮转失败时继续写当前日志文件，不打断调用方。
+        }
+      }
+    }
+    catch { }
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+      try {
+        Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8 -ErrorAction Stop
+        break
+      }
+      catch {
+        if ($attempt -lt 2) { Start-Sleep -Milliseconds 30 }
+      }
+    }
   }
-  $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
-  Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+  catch { }
 }
 
 function Show-Notification {
@@ -310,54 +337,6 @@ function Restore-ActiveSchemeAfterSaver {
     throw "回退默认平衡电源方案失败：仍在使用待清理方案 $AvoidGuid。"
   }
   return 'Balanced'
-}
-
-function Write-AtomicTextFile {
-  param(
-    [string]$Path,
-    [string]$Content
-  )
-  $tempPath = $Path + '.tmp.' + [guid]::NewGuid().ToString('N')
-  $backupPath = $tempPath + '.bak'
-  try {
-    Set-Content -LiteralPath $tempPath -Value $Content -Encoding UTF8
-    $lastError = $null
-    for ($attempt = 0; $attempt -lt 5; $attempt++) {
-      try {
-        if (Test-Path -LiteralPath $Path) {
-          if (Test-Path -LiteralPath $backupPath) { Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue }
-          [System.IO.File]::Replace($tempPath, $Path, $backupPath)
-          Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
-        }
-        else {
-          [System.IO.File]::Move($tempPath, $Path)
-        }
-        $lastError = $null
-        break
-      }
-      catch {
-        $lastError = $_
-        Start-Sleep -Milliseconds 40
-        if (-not (Test-Path -LiteralPath $tempPath)) {
-          if (Test-Path -LiteralPath $Path) { $lastError = $null }
-          break
-        }
-      }
-    }
-    if ($null -ne $lastError) { throw $lastError }
-  }
-  finally {
-    Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
-  }
-}
-
-function Write-AtomicJsonFile {
-  param(
-    [string]$Path,
-    [object]$Object
-  )
-  Write-AtomicTextFile -Path $Path -Content ($Object | ConvertTo-Json -Depth 6)
 }
 
 function Save-State {
@@ -691,9 +670,12 @@ function New-PowerSavingSetup {
 
 function Write-IdleStatus {
   param([string]$Reason)
-  Initialize-Files
-  $text = "状态：未运行`r`n原因：$Reason`r`n更新时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
-  Set-Content -LiteralPath $StatusPath -Value $text -Encoding UTF8
+  try {
+    if (-not (Initialize-Files)) { return }
+    $text = "状态：未运行`r`n原因：$Reason`r`n更新时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+    Write-AtomicTextFile -Path $StatusPath -Content $text
+  }
+  catch { }
 }
 
 function Write-RunningStatus {
@@ -712,7 +694,12 @@ function Write-RunningStatus {
   }
   $modeText = if ($AutoAdjust) { "开启（上限 $($Cap.ToString('0.#')) W）" } else { "关闭（固定目标 $($Cap.ToString('0.#')) W）" }
   $text = "状态：运行中`r`n控制：仅命令开关（无自动启停）`r`n自动调节：$modeText`r`n当前放电功率：$($Reading.DischargeWatts) W`r`n30秒平均功率：$($AverageWatts.ToString('N1')) W`r`n当前目标：$($TargetWatts.ToString('N1')) W（软上限 $($Cap.ToString('0.#')) W）`r`nCPU最大状态：$CurrentMax%（睿频关闭，EPP $EppValue）`r`nCPU负载：$($Reading.CpuLoad)%`r`n剩余电量：$($Reading.ChargePercent)%（约 $($Reading.RemainingWh) Wh）`r`n按平均功率估算续航：$estimate`r`n更新时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
-  Set-Content -LiteralPath $StatusPath -Value $text -Encoding UTF8
+  try {
+    if (Initialize-Files) {
+      Write-AtomicTextFile -Path $StatusPath -Content $text
+    }
+  }
+  catch { }
 
   if ($UpdateToast) {
     $autoText = if ($AutoAdjust) { '自动调节' } else { '固定目标' }
@@ -959,7 +946,14 @@ function Disable-PowerSaving {
     $wasRunning = ($health -eq 'RunningHealthy' -or $health -eq 'RunningStale' -or $health -eq 'Legacy') -or ($workerMutexHeld -eq $true)
 
     if ($wasRunning) {
-      Set-Content -LiteralPath $StopPath -Value 'stop' -Encoding ASCII
+      try {
+        Write-AtomicTextFile -Path $StopPath -Content 'stop'
+      }
+      catch {
+        $stopError = $_.Exception.Message
+        Write-Log "写入停止请求失败：$stopError"
+        throw "无法写入停止请求，未执行电源方案恢复：$stopError"
+      }
       $deadline = (Get-Date).AddSeconds($WorkerStopWaitSeconds)
       while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 250

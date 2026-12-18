@@ -16,6 +16,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '功耗配置校验.ps1')
 . (Join-Path $PSScriptRoot '进程互斥锁.ps1')
+. (Join-Path $PSScriptRoot '文件原子写入.ps1')
 
 $SettingsPath = Join-Path $PSScriptRoot '功耗设置.json'
 $LogoPath = Join-Path $PSScriptRoot '功耗图标.png'
@@ -29,11 +30,19 @@ $watts = $script:WattsDefault
 $autoAdjust = $true
 $isCustom = $false
 
+function Write-SignalFile {
+  param([string]$Path, [string]$Content)
+  try {
+    Write-AtomicTextFile -Path $Path -Content $Content
+  }
+  catch { }
+}
+
 if ($ShowRequest) {
   $trayProbe = Enter-NamedMutex -Name $TrayMutexName -TimeoutSeconds 0
   if ($null -eq $trayProbe) {
     if (Test-Path -LiteralPath $StatePath) {
-      Set-Content -LiteralPath $SignalPath -Value 'show' -Encoding ASCII
+      Write-SignalFile -Path $SignalPath -Content 'show'
     }
     exit 0
   }
@@ -669,7 +678,7 @@ function Save-PowerSettings {
     IsCustom = $script:customMode
     UpdatedAt = [DateTimeOffset]::Now.ToString('o')
   }
-  $settings | ConvertTo-Json | Set-Content -LiteralPath $Path -Encoding UTF8
+  Write-AtomicJsonFile -Path $Path -Object $settings
 }
 
 $saveButton.Add_Click({
@@ -891,7 +900,7 @@ if ($TrayHost) {
   $trayLock = Enter-NamedMutex -Name $TrayMutexName -TimeoutSeconds 0
   if ($null -eq $trayLock) {
     if (Test-Path -LiteralPath $StatePath) {
-      Set-Content -LiteralPath $SignalPath -Value 'show' -Encoding ASCII
+      Write-SignalFile -Path $SignalPath -Content 'show'
     }
     exit 0
   }
@@ -933,7 +942,10 @@ if ($TrayHost) {
     if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Show-PreloadedMenu }
   })
   $script:HostTray.Visible = $true
-  Set-Content -LiteralPath $ReadyPath -Value ([string]$PID) -Encoding ASCII
+  try {
+    Write-AtomicTextFile -Path $ReadyPath -Content ([string]$PID)
+  }
+  catch { }
 
   $script:HostTimer = New-Object System.Windows.Threading.DispatcherTimer
   $script:HostTimer.Interval = [TimeSpan]::FromMilliseconds(250)
@@ -978,7 +990,7 @@ if ($TrayHost) {
 $trayProbe = Enter-NamedMutex -Name $TrayMutexName -TimeoutSeconds 0
 if ($null -eq $trayProbe) {
   if (Test-Path -LiteralPath $StatePath) {
-    Set-Content -LiteralPath $SignalPath -Value 'show' -Encoding ASCII
+    Write-SignalFile -Path $SignalPath -Content 'show'
     exit 0
   }
 }
