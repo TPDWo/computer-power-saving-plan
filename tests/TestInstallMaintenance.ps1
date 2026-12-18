@@ -80,7 +80,7 @@ function Assert-ShortcutSpec {
   }
 }
 
-$tempRoot = Join-Path $env:TEMP ('PowerSavingPlanInstallTest_' + [guid]::NewGuid().ToString('N'))
+$tempRoot = Resolve-PowerSavingProjectRoot -ProjectRoot (Join-Path $env:TEMP ('PowerSavingPlanInstallTest_' + [guid]::NewGuid().ToString('N')))
 $rootOne = Join-Path $tempRoot 'Original Copy One'
 $rootTwo = Join-Path $tempRoot 'New Copy Two'
 $dataOne = Join-Path $tempRoot 'DataOne'
