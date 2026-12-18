@@ -26,6 +26,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '文件原子写入.ps1')
 . (Join-Path $PSScriptRoot '通知功能.ps1')
 . (Join-Path $PSScriptRoot '传感器质量.ps1')
+. (Join-Path $PSScriptRoot '控制算法.ps1')
 $PowerShellExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $PlanName = '动态省电'
 $BoostGuid = 'be337238-0d82-4146-a960-4f3749d470c7'
@@ -50,6 +51,7 @@ $LogPath = Join-Path $LogDir '省电日志.txt'
 $OldLogPath = Join-Path $LogDir '省电日志_旧.txt'
 $StatusPath = Join-Path $LogDir '当前状态.txt'
 $StatePath = Join-Path $PSScriptRoot '运行状态.json'
+$ControlMemoryPath = Join-Path $PSScriptRoot '控制算法记忆.json'
 $TransactionPath = Join-Path $PSScriptRoot '电源方案事务.json'
 $StopPath = Join-Path $PSScriptRoot '停止省电.request'
 $ControlMutexName = 'Global\DoubaoBatterySaver.Control'
@@ -773,7 +775,11 @@ function Rename-SaverScheme {
 }
 
 function New-PowerSavingSetup {
-  param([string]$WorkerInstanceId)
+  param(
+    [string]$WorkerInstanceId,
+    [int]$InitialCpuMax = $InitialMaxCpu
+  )
+  if ($InitialCpuMax -lt $MinimumMaxCpu -or $InitialCpuMax -gt $MaximumMaxCpu) { $InitialCpuMax = $InitialMaxCpu }
   $original = Get-ActiveSchemeGuid
   $transaction = New-PowerTransaction -OriginalGuid $original -WorkerInstanceId $WorkerInstanceId -Stage 'Preparing'
   Save-Transaction -Transaction $transaction
@@ -787,7 +793,7 @@ function New-PowerSavingSetup {
   Save-Transaction -Transaction $transaction
 
   Rename-SaverScheme -SaverGuid $saverGuid
-  Set-SaverSettings -SaverGuid $saverGuid -MaxCpu $InitialMaxCpu
+  Set-SaverSettings -SaverGuid $saverGuid -MaxCpu $InitialCpuMax
 
   $transaction.Stage = 'Activating'
   Save-Transaction -Transaction $transaction
@@ -832,7 +838,8 @@ function Write-RunningStatus {
     [double]$Cap,
     [bool]$AutoAdjust,
     [int]$CurrentMax,
-    [int]$RecentSamples = -1
+    [int]$RecentSamples = -1,
+    [bool]$BasePowerExceedsLimit = $false
   )
   $inv = [System.Globalization.CultureInfo]::InvariantCulture
   $quality = Get-SensorReadingDataQuality -Reading $Reading
@@ -879,6 +886,9 @@ function Write-RunningStatus {
   $lines.Add("30秒平均功率：$averageText")
   $lines.Add("当前目标：$($TargetWatts.ToString('N1', $inv)) W（软上限 $($Cap.ToString('0.#', $inv)) W）")
   $lines.Add("CPU最大状态：$CurrentMax%（睿频关闭，EPP $EppValue）")
+  if ($BasePowerExceedsLimit) {
+    $lines.Add("基础功耗：已超过软上限（CPU 已处于安全下限 $MinimumMaxCpu%）")
+  }
   $lines.Add("CPU负载：$cpuText")
   $lines.Add("剩余电量：$batteryText")
   $lines.Add("按平均功率估算续航：$estimate")
@@ -1254,12 +1264,39 @@ function Start-Worker {
     $control = Read-ControlSettings
     $cap = [double]$control.MaximumTargetWatts
     $autoAdjust = [bool]$control.AutoAdjust
-    $target = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust -DataQuality ([string]$reading.DataQuality)
+    $algorithmState = New-ControlAlgorithmState
+    $target = [double](Update-ControlTargetState -State $algorithmState -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust -DataQuality ([string]$reading.DataQuality))
+
+    $initialCpuMax = [int]$InitialMaxCpu
+    $startupCapReused = $false
+    $pendingStartupMemory = $null
+    $pendingStartupWaitStarted = $false
+    $controlMemory = Read-ControlAlgorithmMemory -Path $ControlMemoryPath
+    if ($autoAdjust -and $null -ne $controlMemory) {
+      if ($reading.DataQuality -eq 'Normal') {
+        $memoryCheck = Test-ControlMemoryReusable -Memory $controlMemory -Cap $cap -Target $target -AutoAdjust $autoAdjust -NowUtc ([DateTime]::UtcNow)
+        if ([bool]$memoryCheck.Reusable) {
+          $initialCpuMax = [int]$memoryCheck.CpuMax
+          $startupCapReused = $true
+        }
+        else {
+          try { Write-Log ("未复用稳定 CPU 上限：{0}。" -f $memoryCheck.Reason) } catch { }
+        }
+      }
+      else {
+        # 启动时传感器非正常，先保持默认上限；等恢复正常并完成稳定等待后再按条件复用。
+        $pendingStartupMemory = $controlMemory
+      }
+    }
+    $algorithmState.StartupCapReused = $startupCapReused
+    $algorithmState.LastCpuBefore = $initialCpuMax
+    $algorithmState.LastCpuAfter = $initialCpuMax
+
     $workerInstanceId = [guid]::NewGuid().ToString('N')
     Clear-NotificationQueue -QueueDir $NotificationQueueDir
 
     try {
-      $setup = New-PowerSavingSetup -WorkerInstanceId $workerInstanceId
+      $setup = New-PowerSavingSetup -WorkerInstanceId $workerInstanceId -InitialCpuMax $initialCpuMax
       $original = $setup.OriginalSchemeGuid
       $saver = $setup.SaverSchemeGuid
       $transaction = $setup.Transaction
@@ -1276,7 +1313,7 @@ function Start-Worker {
       $state = [pscustomobject]@{
         OriginalSchemeGuid = $original
         SaverSchemeGuid = $saver
-        CurrentMax = $InitialMaxCpu
+        CurrentMax = $initialCpuMax
         TargetWatts = $target
         MaximumTargetWatts = $cap
         AutoAdjust = $autoAdjust
@@ -1285,6 +1322,19 @@ function Start-Worker {
         DataQualitySuffix = [string]$reading.DataQualitySuffix
         PowerOnlineKnown = [bool]$reading.PowerOnlineKnown
         PowerOnline = if ($reading.PowerOnlineKnown) { [bool]$reading.PowerOnline } else { $null }
+        AlgorithmVersion = 2
+        ChargeBand = [string]$algorithmState.ChargeBand
+        LoadBand = [string]$algorithmState.LoadBand
+        RecoveryStreak = 0
+        StableStreak = 0
+        FloorOverStreak = 0
+        BasePowerExceedsLimit = $false
+        BasePowerExceededAtUtc = ''
+        BasePowerAverageWatts = $null
+        StabilizeUntilUtc = ''
+        DisturbanceReason = ''
+        StartupCapReused = $startupCapReused
+        LastAlgorithmAction = 'Startup'
         AppliedConfigSchemaVersion = [int]$control.SchemaVersion
         AppliedConfigRevision = [int]$control.Revision
         ConfigAppliedAtUtc = $nowUtcText
@@ -1303,9 +1353,12 @@ function Start-Worker {
       Save-Transaction -Transaction $transaction
 
       Initialize-TrayIcon
-      Write-Log "动态省电已生效：关闭睿频，EPP $EppValue，CPU初始上限 $InitialMaxCpu%，软上限$($cap)W，自动调节=$autoAdjust。托盘调节入口已显示。"
+      Write-Log "动态省电已生效：关闭睿频，EPP $EppValue，CPU初始上限 $initialCpuMax%，软上限$($cap)W，自动调节=$autoAdjust。托盘调节入口已显示。"
+      if ($startupCapReused) {
+        Write-Log "复用最近稳定 CPU 上限 $initialCpuMax%（同软上限、目标相近且在 24 小时内）。"
+      }
       if ($reading.DataQuality -ne 'Normal') {
-        Write-Log "启动时传感器状态：$($reading.DataQualityText)，保持 CPU 上限 $InitialMaxCpu%。"
+        Write-Log "启动时传感器状态：$($reading.DataQualityText)，保持 CPU 上限 $initialCpuMax%。"
       }
       Send-NotificationRequest -Title '动态省电已开启' -Message "睿频已关闭，当前目标约 $($target.ToString('N1', [System.Globalization.CultureInfo]::InvariantCulture))W，软上限$($cap.ToString('0.#', [System.Globalization.CultureInfo]::InvariantCulture))W。" -QueueDir $NotificationQueueDir
     }
@@ -1322,15 +1375,15 @@ function Start-Worker {
     }
 
   $recent = New-Object 'System.Collections.Generic.List[double]'
-  $targetCache = @{}
   $lastAdjust = Get-Date
   $lastStatus = [DateTime]::MinValue
   $lastSchemeCheckUtc = [DateTime]::UtcNow
   $lastStateSignature = Get-StateContentSignature -State $state
   $lastStateWriteUtc = [DateTime]::UtcNow
   $lastLoggedQuality = [string]$reading.DataQuality
-  $warnedCeiling = $false
   $sampleLogFailureLogged = $false
+  $memoryWriteFailureLogged = $false
+  $lastGpuSignature = Get-GpuStateSignature
 
   try {
     while ($true) {
@@ -1352,8 +1405,12 @@ function Start-Worker {
       $autoAdjust = [bool]$state.AutoAdjust
 
       if ($configUpdate.ControlChanged) {
-        $lastAdjust = (Get-Date).AddSeconds(-$AdjustSeconds)
-        Write-Log "已应用调节窗口设置：软上限$($cap)W，自动调节=$autoAdjust。"
+        Reset-ControlDisturbance -State $algorithmState -Reason '配置变化' -NowUtc $nowUtc -WaitSeconds $script:ControlStabilizeSeconds
+        $recent.Clear()
+        $lastAdjust = Get-Date
+        $pendingStartupMemory = $null
+        $pendingStartupWaitStarted = $false
+        Write-Log "已应用调节窗口设置：软上限$($cap)W，自动调节=$autoAdjust；已清空旧样本并等待 $([int]$script:ControlStabilizeSeconds) 秒稳定。"
         Send-NotificationRequest -Title '功耗设置已更新' -Message "软上限 $($cap.ToString('0.#'))W｜自动调节 $(if ($autoAdjust) { '已开启' } else { '已关闭' })" -Silent -QueueDir $NotificationQueueDir
       }
       elseif ($configUpdate.ReceiptChanged) {
@@ -1366,7 +1423,23 @@ function Start-Worker {
         if ($active -ne $state.SaverSchemeGuid) {
           # 手动运行期间若工具箱/Fn+Q切走方案，重新应用省电方案，不修改原恢复方案。
           Set-SaverCpu -SaverGuid $state.SaverSchemeGuid -MaxCpu ([int]$state.CurrentMax)
-          Write-Log "检测到工具箱或其他程序切换电源方案，已重新应用手动省电方案。"
+          Reset-ControlDisturbance -State $algorithmState -Reason '重新应用电源方案' -NowUtc ([DateTime]::UtcNow) -WaitSeconds $script:ControlStabilizeSeconds
+          $recent.Clear()
+          $lastAdjust = Get-Date
+          Write-Log "检测到工具箱或其他程序切换电源方案，已重新应用手动省电方案；已清空旧样本并等待 $([int]$script:ControlStabilizeSeconds) 秒稳定。"
+        }
+        $gpuSignature = Get-GpuStateSignature
+        if (-not [string]::IsNullOrWhiteSpace([string]$gpuSignature)) {
+          if ([string]::IsNullOrWhiteSpace([string]$lastGpuSignature)) {
+            $lastGpuSignature = [string]$gpuSignature
+          }
+          elseif ([string]$gpuSignature -ne [string]$lastGpuSignature) {
+            $lastGpuSignature = [string]$gpuSignature
+            Reset-ControlDisturbance -State $algorithmState -Reason '独显状态变化' -NowUtc ([DateTime]::UtcNow) -WaitSeconds $script:ControlStabilizeSeconds
+            $recent.Clear()
+            $lastAdjust = Get-Date
+            Write-Log "检测到独显状态变化，已清空旧样本并等待 $([int]$script:ControlStabilizeSeconds) 秒稳定。"
+          }
         }
       }
 
@@ -1390,6 +1463,10 @@ function Start-Worker {
         }
         $lastLoggedQuality = $quality
       }
+      if ($qualityChanged -and $quality -ne 'Normal') {
+        Reset-ControlAlgorithmEpisodes -State $algorithmState
+        $pendingStartupWaitStarted = $false
+      }
 
       if ($quality -eq 'Normal') {
         if ((Test-SensorReadingKnown -Reading $reading -Name 'DischargeWatts') -and
@@ -1411,10 +1488,54 @@ function Start-Worker {
         $recent.Clear()
       }
 
+      $chargeArg = Get-SensorReadingPropertyValue -Object $reading -Name 'ChargePercent'
+      $loadArg = Get-SensorReadingPropertyValue -Object $reading -Name 'CpuLoad'
+      $target = [double](Update-ControlTargetState -State $algorithmState -ChargePercent $chargeArg -CpuLoad $loadArg -Cap $cap -AutoAdjust $autoAdjust -DataQuality $quality)
+
       $now = Get-Date
+      if ($null -ne $pendingStartupMemory) {
+        if ($quality -ne 'Normal') {
+          $pendingStartupWaitStarted = $false
+        }
+        elseif (-not $pendingStartupWaitStarted) {
+          Reset-ControlDisturbance -State $algorithmState -Reason '启动稳定上限复用等待' -NowUtc ([DateTime]::UtcNow) -WaitSeconds $script:ControlStabilizeSeconds
+          $pendingStartupWaitStarted = $true
+          $recent.Clear()
+          $lastAdjust = $now
+          Write-Log "传感器已恢复正常，等待 $([int]$script:ControlStabilizeSeconds) 秒稳定后判断是否复用最近稳定 CPU 上限。"
+        }
+        elseif (-not (Test-ControlStabilizing -State $algorithmState -NowUtc ([DateTime]::UtcNow))) {
+          $reuseCheck = Test-ControlMemoryReusable -Memory $pendingStartupMemory -Cap $cap -Target $target -AutoAdjust $autoAdjust -NowUtc ([DateTime]::UtcNow)
+          if ([bool]$reuseCheck.Reusable) {
+            $reuseCpu = [int]$reuseCheck.CpuMax
+            $oldReuseCpu = [int]$state.CurrentMax
+            if ($reuseCpu -ne $oldReuseCpu) {
+              Set-SaverCpuLimit -SaverGuid $state.SaverSchemeGuid -MaxCpu $reuseCpu
+              $state.CurrentMax = $reuseCpu
+              Write-Log ("启动后复用最近稳定 CPU 上限：{0}%→{1}%。" -f $oldReuseCpu, $reuseCpu)
+            }
+            else {
+              Write-Log "启动后确认复用最近稳定 CPU 上限 $reuseCpu%。"
+            }
+            $state.StartupCapReused = $true
+            $algorithmState.StartupCapReused = $true
+            $algorithmState.LastCpuBefore = $reuseCpu
+            $algorithmState.LastCpuAfter = $reuseCpu
+            $recent.Clear()
+          }
+          else {
+            Write-Log ("启动后未复用稳定 CPU 上限：{0}；保持当前 {1}%。" -f $reuseCheck.Reason, [int]$state.CurrentMax)
+          }
+          $pendingStartupMemory = $null
+          $pendingStartupWaitStarted = $false
+          $algorithmState.StabilizeUntilUtc = ''
+          $algorithmState.DisturbanceReason = ''
+          $lastAdjust = $now
+        }
+      }
+
       $adjustDue = ($quality -eq 'Normal' -and $recent.Count -ge 6 -and (($now - $lastAdjust).TotalSeconds -ge $AdjustSeconds))
       $statusDue = ((($now - $lastStatus).TotalSeconds -ge $StatusRefreshSeconds))
-      $target = Get-CachedDynamicTarget -Cache $targetCache -Reading $reading -Cap $cap -AutoAdjust $autoAdjust
 
       if ($configUpdate.ControlChanged -or $qualityChanged) {
         $state.TargetWatts = [double]$target
@@ -1423,41 +1544,64 @@ function Start-Worker {
       if ($adjustDue) {
         $average = ($recent | Measure-Object -Average).Average
         $oldMax = [int]$state.CurrentMax
-        $newMax = $oldMax
-        $chargeValue = [double](Get-SensorReadingPropertyValue -Object $reading -Name 'ChargePercent')
-        $loadValue = [double](Get-SensorReadingPropertyValue -Object $reading -Name 'CpuLoad')
+        $chargeValue = if ($null -ne $chargeArg) { [double]$chargeArg } else { 0.0 }
+        $loadValue = $loadArg
+        $decision = Get-ControlAdjustmentDecision -State $algorithmState -AverageWatts $average -LoadValue $loadValue -TargetWatts $target -Cap $cap -CurrentMax $oldMax -AutoAdjust $autoAdjust -DataQuality $quality -NowUtc $nowUtc
 
-        if (($average -gt ($target + 0.5) -or $average -gt $cap) -and $oldMax -gt $MinimumMaxCpu) {
-          $newMax = [math]::Max($MinimumMaxCpu, $oldMax - 5)
+        if ([int]$decision.NewCpu -ne $oldMax) {
+          Set-SaverCpuLimit -SaverGuid $state.SaverSchemeGuid -MaxCpu ([int]$decision.NewCpu)
+          $state.CurrentMax = [int]$decision.NewCpu
+          Write-Log ("电量{0}%，负载{1}%，平均放电{2:N1}W，目标{3:N1}W，CPU上限{4}%→{5}%（{6}）。" -f $chargeValue, $loadValue, $average, $target, $oldMax, [int]$decision.NewCpu, $decision.Action)
         }
-        elseif ($average -lt ($target - 1.5) -and $loadValue -ge 55 -and $oldMax -lt $MaximumMaxCpu) {
-          # 仅在CPU确实繁忙且功耗有余量时增加资源，轻载不盲目提高频率。
-          $newMax = [math]::Min($MaximumMaxCpu, $oldMax + 3)
+        elseif ([bool]$decision.NotifyBasePower) {
+          Write-Log ("CPU已到下限，连续{0}个周期平均放电仍约{1:N1}W，超过软上限{2}W。已标记基础功耗超限，保持安全下限，未自动关闭程序或调整亮度。" -f [int]$decision.FloorOverStreak, $average, $cap)
+          Send-NotificationRequest -Title ("基础功耗已超过{0}W软上限" -f $cap.ToString('0.#')) -Message ("CPU已处于{0}%安全下限，30秒平均放电仍约{1:N1}W。请降低屏幕亮度、关闭独显或减少外设和后台负载；程序会保持安全下限。" -f [int]$MinimumMaxCpu, $average) -QueueDir $NotificationQueueDir
         }
-
-        if ($newMax -ne $oldMax) {
-          Set-SaverCpuLimit -SaverGuid $state.SaverSchemeGuid -MaxCpu $newMax
-          $state.CurrentMax = $newMax
-          Write-Log ("电量{0}%，负载{1}%，平均放电{2:N1}W，目标{3:N1}W，CPU上限{4}%→{5}%。" -f $chargeValue, $loadValue, $average, $target, $oldMax, $newMax)
+        if ([bool]$decision.BasePowerCleared) {
+          Write-Log '基础功耗超限标记已解除。'
         }
-        elseif ($average -gt $cap -and $oldMax -le $MinimumMaxCpu -and -not $warnedCeiling) {
-          Write-Log ("CPU已到下限，平均放电仍约{0:N1}W，超过软上限{1}W。未自动关闭程序或调整亮度。" -f $average, $cap)
-          Send-NotificationRequest -Title "仍高于$($cap.ToString('0.#'))W控制目标" -Message 'CPU已到下限。请降低屏幕亮度、确认独显关闭，或减少外设和后台负载。' -QueueDir $NotificationQueueDir
-          $warnedCeiling = $true
-        }
-        elseif ($average -le $cap) {
-          $warnedCeiling = $false
+        if ([bool]$decision.NewlyStable) {
+          try {
+            Write-ControlAlgorithmMemory -Path $ControlMemoryPath -CpuMax ([int]$state.CurrentMax) -Cap $cap -Target $target -NowUtc ([DateTime]::UtcNow)
+            $controlMemory = [pscustomobject]@{
+              Version = 1
+              LastStableCpuMax = [int]$state.CurrentMax
+              StableAtUtc = [DateTime]::UtcNow.ToString('o')
+              CapWatts = [double]$cap
+              TargetWatts = [double]$target
+            }
+            $memoryWriteFailureLogged = $false
+          }
+          catch {
+            if (-not $memoryWriteFailureLogged) {
+              try { Write-Log "写入控制算法记忆失败：$($_.Exception.Message)" } catch { }
+              $memoryWriteFailureLogged = $true
+            }
+          }
         }
 
         $state.TargetWatts = [double]$target
         $lastAdjust = $now
       }
 
+      $state.ChargeBand = [string]$algorithmState.ChargeBand
+      $state.LoadBand = [string]$algorithmState.LoadBand
+      $state.RecoveryStreak = [int]$algorithmState.RecoveryStreak
+      $state.StableStreak = [int]$algorithmState.StableStreak
+      $state.FloorOverStreak = [int]$algorithmState.FloorOverStreak
+      $state.BasePowerExceedsLimit = [bool]$algorithmState.BasePowerExceedsLimit
+      $state.BasePowerExceededAtUtc = [string]$algorithmState.BasePowerExceededAtUtc
+      $state.BasePowerAverageWatts = $algorithmState.BasePowerAverageWatts
+      $state.StabilizeUntilUtc = [string]$algorithmState.StabilizeUntilUtc
+      $state.DisturbanceReason = [string]$algorithmState.DisturbanceReason
+      $state.StartupCapReused = [bool]$algorithmState.StartupCapReused
+      $state.LastAlgorithmAction = [string]$algorithmState.LastAction
+
       if ($statusDue) {
         $statusAverage = 0.0
         $statusSamples = $recent.Count
         if ($statusSamples -gt 0) { $statusAverage = ($recent | Measure-Object -Average).Average }
-        Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts ([double]$target) -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax) -RecentSamples $statusSamples | Out-Null
+        Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts ([double]$target) -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax) -RecentSamples $statusSamples -BasePowerExceedsLimit ([bool]$state.BasePowerExceedsLimit) | Out-Null
         $lastStatus = $now
       }
 

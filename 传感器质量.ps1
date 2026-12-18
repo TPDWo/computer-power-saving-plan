@@ -105,11 +105,18 @@ function Get-RuntimeStatusText {
 
   $quality = [string](Get-SensorReadingPropertyValue -Object $State -Name 'DataQuality')
   if ([string]::IsNullOrWhiteSpace($quality)) { $quality = $script:SensorQualityNormal }
-  if ($quality -eq $script:SensorQualityNormal) { return $base }
-  $suffix = [string](Get-SensorReadingPropertyValue -Object $State -Name 'DataQualitySuffix')
-  if ([string]::IsNullOrWhiteSpace($suffix)) { $suffix = Get-SensorQualitySuffix -Quality $quality }
-  if ([string]::IsNullOrWhiteSpace($suffix)) { return $base }
-  return ($base + ' · ' + $suffix)
+  $suffixes = New-Object 'System.Collections.Generic.List[string]'
+  if ($quality -ne $script:SensorQualityNormal) {
+    $suffix = [string](Get-SensorReadingPropertyValue -Object $State -Name 'DataQualitySuffix')
+    if ([string]::IsNullOrWhiteSpace($suffix)) { $suffix = Get-SensorQualitySuffix -Quality $quality }
+    if (-not [string]::IsNullOrWhiteSpace($suffix)) { $suffixes.Add($suffix) }
+  }
+  $basePowerFlag = Get-SensorReadingPropertyValue -Object $State -Name 'BasePowerExceedsLimit'
+  if ($null -ne $basePowerFlag -and [bool]$basePowerFlag) {
+    $suffixes.Add('基础功耗超限')
+  }
+  if ($suffixes.Count -eq 0) { return $base }
+  return ($base + ' · ' + ($suffixes -join ' · '))
 }
 
 function Get-SensorNumericProperty {

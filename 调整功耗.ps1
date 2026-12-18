@@ -957,6 +957,10 @@ if ($ValidateOnly) {
   if ($abnormalRuntimeText -ne '当前目标 15.5 W · CPU 上限 60% · 插电中，无放电数据') { throw '异常传感器后缀未正确拼接到运行状态文案。' }
   $normalRuntimeText = Get-RuntimeStatusText -State ([pscustomobject]@{ TargetWatts = 15.5; CurrentMax = 60 })
   if ($normalRuntimeText -ne '当前目标 15.5 W · CPU 上限 60%') { throw '正常状态运行文案发生变化。' }
+  $basePowerRuntimeText = Get-RuntimeStatusText -State ([pscustomobject]@{ TargetWatts = 15.5; CurrentMax = 20; BasePowerExceedsLimit = $true })
+  if ($basePowerRuntimeText -ne '当前目标 15.5 W · CPU 上限 20% · 基础功耗超限') { throw '基础功耗超限后缀未正确拼接到运行状态文案。' }
+  $combinedRuntimeText = Get-RuntimeStatusText -State ([pscustomobject]@{ TargetWatts = 15.5; CurrentMax = 20; DataQuality = 'PluggedNoDischarge'; DataQualitySuffix = '插电中，无放电数据'; BasePowerExceedsLimit = $true })
+  if ($combinedRuntimeText -ne '当前目标 15.5 W · CPU 上限 20% · 插电中，无放电数据 · 基础功耗超限') { throw '异常传感器与基础功耗超限后缀组合不正确。' }
   $digitComposition = [System.Windows.Input.TextComposition]::new([System.Windows.Input.InputManager]::Current, $customWatts, '7')
   $digitArgs = [System.Windows.Input.TextCompositionEventArgs]::new([System.Windows.Input.Keyboard]::PrimaryDevice, $digitComposition)
   $digitArgs.RoutedEvent = [System.Windows.UIElement]::PreviewTextInputEvent
