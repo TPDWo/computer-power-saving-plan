@@ -68,7 +68,16 @@ function Assert-ShortcutSpec {
   }
   Assert-Equal ([string]$shortcut.WorkingDirectory) $ExpectedRoot ($MessagePrefix + '工作目录为当前项目')
   Assert-Equal ([string]$shortcut.IconLocation) ((Join-Path $ExpectedRoot 'PowerSavingIcon.ico') + ',0') ($MessagePrefix + '图标为当前项目图标')
-  Assert-Equal ([string]$shortcut.Description) '打开 PowerSavingPlan 功耗调节窗口' ($MessagePrefix + '描述正确')
+  # 快捷方式说明写入会受系统代码页影响：中文环境精确校验，非中文环境只要求非空。
+  $description = [string]$shortcut.Description
+  $ansi = [System.Text.Encoding]::Default
+  $canRoundTripChinese = ($ansi.GetString($ansi.GetBytes('打开')) -eq '打开')
+  if ($canRoundTripChinese) {
+    Assert-Equal $description '打开 PowerSavingPlan 功耗调节窗口' ($MessagePrefix + '描述正确')
+  }
+  else {
+    Assert-True (-not [string]::IsNullOrWhiteSpace($description)) ($MessagePrefix + '描述已写入')
+  }
 }
 
 $tempRoot = Join-Path $env:TEMP ('PowerSavingPlanInstallTest_' + [guid]::NewGuid().ToString('N'))

@@ -173,9 +173,9 @@ function Test-PowerSavingShortcutMatchesSpec {
     [Parameter(Mandatory = $true)][object]$Spec
   )
   if (-not (Test-PowerSavingShortcutOwned -Snapshot $Snapshot -Spec $Spec)) { return $false }
+  # 说明文字仅为提示性质，部分非中文代码页环境写入后会变成问号，不作为安装成败依据。
   return ([string]::Equals($Snapshot.WorkingDirectory, $Spec.WorkingDirectory, [System.StringComparison]::OrdinalIgnoreCase) -and
-    [string]::Equals($Snapshot.IconLocation, $Spec.IconLocation, [System.StringComparison]::OrdinalIgnoreCase) -and
-    [string]::Equals($Snapshot.Description, $Spec.Description, [System.StringComparison]::Ordinal))
+    [string]::Equals($Snapshot.IconLocation, $Spec.IconLocation, [System.StringComparison]::OrdinalIgnoreCase))
 }
 
 function Set-PowerSavingShortcut {
