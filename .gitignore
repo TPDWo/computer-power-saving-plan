@@ -3,6 +3,7 @@
 电源方案事务.json
 控制算法记忆.json
 停止省电.request
+联动重新开始.request
 界面主机.ready
 显示功耗窗口.request
 通知队列/
