@@ -41,6 +41,9 @@ $UiLauncherPath = Join-Path $PSScriptRoot '打开功耗调节.vbs'
 $UiHostLauncherPath = Join-Path $PSScriptRoot '启动功耗托盘.vbs'
 $SampleSeconds = 5
 $AdjustSeconds = 30
+$SchemeCheckSeconds = 30
+$HeartbeatWriteSeconds = 10
+$StatusRefreshSeconds = 10
 $LogDir = Join-Path $PSScriptRoot '日志'
 $LogPath = Join-Path $LogDir '省电日志.txt'
 $OldLogPath = Join-Path $LogDir '省电日志_旧.txt'
@@ -55,6 +58,7 @@ $WorkerStartupTimeoutSeconds = 15
 $WorkerHeartbeatTimeoutSeconds = 30
 $WorkerStopWaitSeconds = 12
 $script:WarnedSettings = @{}
+$script:LastRunningStatusBodies = @{}
 
 function Initialize-Files {
   try {
@@ -371,6 +375,63 @@ function Save-State {
   Write-AtomicJsonFile -Path $StatePath -Object $State
 }
 
+function Get-StateContentSignature {
+  param([Parameter(Mandatory = $true)][object]$State)
+  $content = [ordered]@{}
+  foreach ($property in $State.PSObject.Properties) {
+    if ($property.Name -eq 'HeartbeatUtc') { continue }
+    $content[$property.Name] = $property.Value
+  }
+  return ($content | ConvertTo-Json -Depth 6 -Compress)
+}
+
+function Save-WorkerStateWhenNeeded {
+  param(
+    [Parameter(Mandatory = $true)][object]$State,
+    [AllowEmptyString()][string]$LastSignature = '',
+    [DateTime]$LastWriteUtc = [DateTime]::MinValue,
+    [DateTime]$NowUtc = [DateTime]::UtcNow,
+    [double]$HeartbeatIntervalSeconds = 10
+  )
+  $now = $NowUtc
+  if ($now.Kind -eq [DateTimeKind]::Unspecified) {
+    $now = [DateTime]::SpecifyKind($now, [DateTimeKind]::Utc)
+  }
+  $now = $now.ToUniversalTime()
+  $lastWrite = $LastWriteUtc
+  if ($lastWrite.Kind -eq [DateTimeKind]::Unspecified) {
+    $lastWrite = [DateTime]::SpecifyKind($lastWrite, [DateTimeKind]::Utc)
+  }
+  $heartbeatDue = (($lastWrite -eq [DateTime]::MinValue) -or (($now - $lastWrite.ToUniversalTime()).TotalSeconds -ge $HeartbeatIntervalSeconds))
+  $signature = Get-StateContentSignature -State $State
+  if ($signature -eq $LastSignature -and -not $heartbeatDue) {
+    return [pscustomobject]@{
+      Written = $false
+      Signature = $LastSignature
+      LastWriteUtc = $LastWriteUtc
+    }
+  }
+  Set-StateMemberValue -Object $State -Name 'HeartbeatUtc' -Value $now.ToString('o')
+  Save-State -State $State
+  return [pscustomobject]@{
+    Written = $true
+    Signature = $signature
+    LastWriteUtc = $now
+  }
+}
+
+function Test-SchemeCheckDue {
+  param(
+    [DateTime]$NowUtc = [DateTime]::UtcNow,
+    [DateTime]$LastCheckUtc = [DateTime]::MinValue,
+    [switch]$Force,
+    [double]$IntervalSeconds = 30
+  )
+  if ($Force) { return $true }
+  if ($LastCheckUtc -eq [DateTime]::MinValue) { return $true }
+  return (($NowUtc.ToUniversalTime() - $LastCheckUtc.ToUniversalTime()).TotalSeconds -ge $IntervalSeconds)
+}
+
 function Read-State {
   if (-not (Test-Path -LiteralPath $StatePath)) { return $null }
   try {
@@ -606,6 +667,24 @@ function Get-DynamicTarget {
   return [math]::Max($floor, [math]::Min($Cap, $target))
 }
 
+function Get-CachedDynamicTarget {
+  param(
+    [Parameter(Mandatory = $true)][hashtable]$Cache,
+    [Parameter(Mandatory = $true)][object]$Reading,
+    [double]$Cap = 18.0,
+    [bool]$AutoAdjust = $true
+  )
+  $capText = ([double]$Cap).ToString('R', [System.Globalization.CultureInfo]::InvariantCulture)
+  $key = '{0}|{1}|{2}|{3}' -f [int]$Reading.ChargePercent, [int]$Reading.CpuLoad, $capText, [bool]$AutoAdjust
+  if ($Cache.ContainsKey('Key') -and [string]$Cache['Key'] -eq $key) {
+    return [double]$Cache['Value']
+  }
+  $value = Get-DynamicTarget -ChargePercent ([int]$Reading.ChargePercent) -CpuLoad ([int]$Reading.CpuLoad) -Cap ([double]$Cap) -AutoAdjust ([bool]$AutoAdjust)
+  $Cache['Key'] = $key
+  $Cache['Value'] = $value
+  return [double]$value
+}
+
 function Set-OptionalPowerValue {
   param(
     [string]$SchemeGuid,
@@ -624,15 +703,26 @@ function Set-OptionalPowerValue {
   }
 }
 
+function Set-SaverCpuLimit {
+  param(
+    [string]$SaverGuid,
+    [int]$MaxCpu
+  )
+  # 稳定运行中只更新 CPU 最大状态，避免重复写入最小状态、睿频、EPP 和 setactive。
+  foreach ($command in @('/setacvalueindex', '/setdcvalueindex')) {
+    & powercfg $command $SaverGuid SUB_PROCESSOR PROCTHROTTLEMAX $MaxCpu | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '设置 CPU 最大状态失败。' }
+  }
+}
+
 function Set-SaverSettings {
   param(
     [string]$SaverGuid,
     [int]$MaxCpu
   )
   # 纯手动模式下同时设置AC/DC，确保插电时执行-On也能生效。
+  Set-SaverCpuLimit -SaverGuid $SaverGuid -MaxCpu $MaxCpu
   foreach ($command in @('/setacvalueindex', '/setdcvalueindex')) {
-    & powercfg $command $SaverGuid SUB_PROCESSOR PROCTHROTTLEMAX $MaxCpu | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw '设置 CPU 最大状态失败。' }
     & powercfg $command $SaverGuid SUB_PROCESSOR PROCTHROTTLEMIN 5 | Out-Null
   }
   # 显式GUID可兼容未注册PERFBOOSTMODE/PERFEPP别名的系统。
@@ -695,8 +785,18 @@ function New-PowerSavingSetup {
   }
 }
 
+function Get-StatusCacheKey {
+  param([string]$Path)
+  try { return [System.IO.Path]::GetFullPath($Path) }
+  catch { return [string]$Path }
+}
+
 function Write-IdleStatus {
   param([string]$Reason)
+  $cacheKey = Get-StatusCacheKey -Path $StatusPath
+  if ($script:LastRunningStatusBodies.ContainsKey($cacheKey)) {
+    [void]$script:LastRunningStatusBodies.Remove($cacheKey)
+  }
   try {
     if (-not (Initialize-Files)) { return }
     $text = "状态：未运行`r`n原因：$Reason`r`n更新时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
@@ -719,13 +819,23 @@ function Write-RunningStatus {
     $estimate = '{0:N1} 小时' -f ($Reading.RemainingWh / $AverageWatts)
   }
   $modeText = if ($AutoAdjust) { "开启（上限 $($Cap.ToString('0.#')) W）" } else { "关闭（固定目标 $($Cap.ToString('0.#')) W）" }
-  $text = "状态：运行中`r`n控制：仅命令开关（无自动启停）`r`n自动调节：$modeText`r`n当前放电功率：$($Reading.DischargeWatts) W`r`n30秒平均功率：$($AverageWatts.ToString('N1')) W`r`n当前目标：$($TargetWatts.ToString('N1')) W（软上限 $($Cap.ToString('0.#')) W）`r`nCPU最大状态：$CurrentMax%（睿频关闭，EPP $EppValue）`r`nCPU负载：$($Reading.CpuLoad)%`r`n剩余电量：$($Reading.ChargePercent)%（约 $($Reading.RemainingWh) Wh）`r`n按平均功率估算续航：$estimate`r`n更新时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+  $body = "状态：运行中`r`n控制：仅命令开关（无自动启停）`r`n自动调节：$modeText`r`n当前放电功率：$($Reading.DischargeWatts) W`r`n30秒平均功率：$($AverageWatts.ToString('N1')) W`r`n当前目标：$($TargetWatts.ToString('N1')) W（软上限 $($Cap.ToString('0.#')) W）`r`nCPU最大状态：$CurrentMax%（睿频关闭，EPP $EppValue）`r`nCPU负载：$($Reading.CpuLoad)%`r`n剩余电量：$($Reading.ChargePercent)%（约 $($Reading.RemainingWh) Wh）`r`n按平均功率估算续航：$estimate"
+  $cacheKey = Get-StatusCacheKey -Path $StatusPath
+  if ($script:LastRunningStatusBodies.ContainsKey($cacheKey) -and
+      [string]$script:LastRunningStatusBodies[$cacheKey] -eq $body -and
+      (Test-Path -LiteralPath $StatusPath)) {
+    return $false
+  }
+  $text = $body + "`r`n更新时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
   try {
     if (Initialize-Files) {
       Write-AtomicTextFile -Path $StatusPath -Content $text
+      $script:LastRunningStatusBodies[$cacheKey] = $body
+      return $true
     }
   }
   catch { }
+  return $false
 }
 
 function Get-SafePropertyValue {
@@ -1115,7 +1225,7 @@ function Start-Worker {
         WorkerInstanceId = $workerInstanceId
         WorkerPid = $PID
         WorkerStartTimeUtc = $workerStartUtc.ToString('o')
-        HeartbeatUtc = $nowUtcText
+        HeartbeatUtc = [DateTime]::UtcNow.ToString('o')
         StartedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
       }
       Save-State -State $state
@@ -1139,8 +1249,12 @@ function Start-Worker {
     }
 
   $recent = New-Object 'System.Collections.Generic.List[double]'
+  $targetCache = @{}
   $lastAdjust = Get-Date
   $lastStatus = [DateTime]::MinValue
+  $lastSchemeCheckUtc = [DateTime]::UtcNow
+  $lastStateSignature = Get-StateContentSignature -State $state
+  $lastStateWriteUtc = [DateTime]::UtcNow
   $warnedCeiling = $false
 
   try {
@@ -1156,11 +1270,9 @@ function Start-Worker {
         break
       }
 
-      $state.HeartbeatUtc = [DateTime]::UtcNow.ToString('o')
-
       $control = Read-ControlSettings
-      $configUpdate = Update-WorkerConfigReceipt -State $state -Control $control -NowUtc ([DateTime]::UtcNow)
-      Save-State -State $state
+      $nowUtc = [DateTime]::UtcNow
+      $configUpdate = Update-WorkerConfigReceipt -State $state -Control $control -NowUtc $nowUtc
       $cap = [double]$state.MaximumTargetWatts
       $autoAdjust = [bool]$state.AutoAdjust
 
@@ -1173,22 +1285,23 @@ function Start-Worker {
         Write-Log "已确认配置修订号 $([int]$state.AppliedConfigRevision)（控制参数未变化）。"
       }
 
+      if (Test-SchemeCheckDue -NowUtc $nowUtc -LastCheckUtc $lastSchemeCheckUtc -Force:$configUpdate.ControlChanged -IntervalSeconds $SchemeCheckSeconds) {
+        $lastSchemeCheckUtc = $nowUtc
+        $active = Get-ActiveSchemeGuid
+        if ($active -ne $state.SaverSchemeGuid) {
+          # 手动运行期间若工具箱/Fn+Q切走方案，重新应用省电方案，不修改原恢复方案。
+          Set-SaverCpu -SaverGuid $state.SaverSchemeGuid -MaxCpu ([int]$state.CurrentMax)
+          Write-Log "检测到工具箱或其他程序切换电源方案，已重新应用手动省电方案。"
+        }
+      }
+
       $reading = Get-BatteryReading
       if ($null -eq $reading) {
+        $persist = Save-WorkerStateWhenNeeded -State $state -LastSignature $lastStateSignature -LastWriteUtc $lastStateWriteUtc -NowUtc ([DateTime]::UtcNow) -HeartbeatIntervalSeconds $HeartbeatWriteSeconds
+        $lastStateSignature = $persist.Signature
+        $lastStateWriteUtc = $persist.LastWriteUtc
         Wait-WorkerInterval -Seconds 10
         continue
-      }
-
-      if ($configUpdate.ControlChanged) {
-        $state.TargetWatts = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
-        Save-State -State $state
-      }
-
-      $active = Get-ActiveSchemeGuid
-      if ($active -ne $state.SaverSchemeGuid) {
-        # 手动运行期间若工具箱/Fn+Q切走方案，重新应用省电方案，不修改原恢复方案。
-        Set-SaverCpu -SaverGuid $state.SaverSchemeGuid -MaxCpu ([int]$state.CurrentMax)
-        Write-Log "检测到工具箱或其他程序切换电源方案，已重新应用手动省电方案。"
       }
 
       if ($reading.DischargeWatts -gt 0) {
@@ -1200,10 +1313,20 @@ function Start-Worker {
         $recent.Clear()
       }
 
-      $elapsedAdjust = (Get-Date) - $lastAdjust
-      if ($recent.Count -ge 6 -and $elapsedAdjust.TotalSeconds -ge $AdjustSeconds) {
+      $now = Get-Date
+      $adjustDue = ($recent.Count -ge 6 -and (($now - $lastAdjust).TotalSeconds -ge $AdjustSeconds))
+      $statusDue = ((($now - $lastStatus).TotalSeconds -ge $StatusRefreshSeconds))
+      $target = $null
+      if ($configUpdate.ControlChanged -or $adjustDue -or $statusDue) {
+        $target = Get-CachedDynamicTarget -Cache $targetCache -Reading $reading -Cap $cap -AutoAdjust $autoAdjust
+      }
+
+      if ($configUpdate.ControlChanged) {
+        $state.TargetWatts = [double]$target
+      }
+
+      if ($adjustDue) {
         $average = ($recent | Measure-Object -Average).Average
-        $target = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
         $oldMax = [int]$state.CurrentMax
         $newMax = $oldMax
 
@@ -1216,7 +1339,7 @@ function Start-Worker {
         }
 
         if ($newMax -ne $oldMax) {
-          Set-SaverCpu -SaverGuid $state.SaverSchemeGuid -MaxCpu $newMax
+          Set-SaverCpuLimit -SaverGuid $state.SaverSchemeGuid -MaxCpu $newMax
           $state.CurrentMax = $newMax
           Write-Log ("电量{0}%，负载{1}%，平均放电{2:N1}W，目标{3:N1}W，CPU上限{4}%→{5}%。" -f $reading.ChargePercent, $reading.CpuLoad, $average, $target, $oldMax, $newMax)
         }
@@ -1229,19 +1352,21 @@ function Start-Worker {
           $warnedCeiling = $false
         }
 
-        $state.TargetWatts = $target
-        Save-State -State $state
-        $lastAdjust = Get-Date
+        $state.TargetWatts = [double]$target
+        $lastAdjust = $now
       }
 
-      $elapsedStatus = (Get-Date) - $lastStatus
-      if ($elapsedStatus.TotalSeconds -ge 10) {
+      if ($statusDue) {
         $statusAverage = 0.0
         if ($recent.Count -gt 0) { $statusAverage = ($recent | Measure-Object -Average).Average }
-        $currentTarget = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
-        Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts $currentTarget -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax)
-        $lastStatus = Get-Date
+        Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts ([double]$target) -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax) | Out-Null
+        $lastStatus = $now
       }
+
+      $persist = Save-WorkerStateWhenNeeded -State $state -LastSignature $lastStateSignature -LastWriteUtc $lastStateWriteUtc -NowUtc ([DateTime]::UtcNow) -HeartbeatIntervalSeconds $HeartbeatWriteSeconds
+      $lastStateSignature = $persist.Signature
+      $lastStateWriteUtc = $persist.LastWriteUtc
+
       Wait-WorkerInterval -Seconds $SampleSeconds
     }
   }
