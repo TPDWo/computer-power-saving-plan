@@ -45,8 +45,8 @@ try {
   & (Join-Path $projectRoot 'build\BuildLauncher.ps1') -OutputPath $exePath | Out-Null
   Assert-True (Test-Path -LiteralPath $exePath) '启动器编译输出存在'
   $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
-  Assert-Equal ([string]$versionInfo.FileVersion) '1.0.0.0' '启动器文件版本为 1.0.0.0'
-  Assert-Equal ([string]$versionInfo.ProductVersion) '1.0.0' '启动器产品版本为 1.0.0'
+  Assert-Equal ([string]$versionInfo.FileVersion) '1.0.1.0' '启动器文件版本为 1.0.1.0'
+  Assert-Equal ([string]$versionInfo.ProductVersion) '1.0.1' '启动器产品版本为 1.0.1'
   Assert-Equal ([string]$versionInfo.ProductName) 'PowerSavingPlan' '启动器产品名为 PowerSavingPlan'
 
   $outputPath = Join-Path $tempRoot 'launcher-output.txt'
@@ -125,7 +125,7 @@ exit 0
   $sourceText = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'launcher\PowerSavingPlan.cs'), [System.Text.Encoding]::UTF8)
   Assert-True ($sourceText -notmatch '(?i)doubao|豆包') '启动器源码不含旧品牌痕迹'
   Assert-True ($sourceText.Contains('PowerSavingWorker.ps1') -and $sourceText.Contains('PowerControlUi.ps1')) '启动器调用新英文脚本'
-  Assert-True ($sourceText.Contains('1.0.0.0') -and $sourceText.Contains('1.0.0')) '启动器声明 1.0.0.0 版本信息'
+  Assert-True ($sourceText.Contains('1.0.1.0') -and $sourceText.Contains('1.0.1')) '启动器声明 1.0.1.0 版本信息'
   Assert-True ($sourceText.Contains('-On') -and $sourceText.Contains('-Off')) '启动器实现显式 -On / -Off 参数'
 }
 finally {

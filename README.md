@@ -15,7 +15,7 @@ Windows 动态省电与功耗目标调节工具，提供中文 WPF 功耗调节�
 运行发布目录中的安装程序：
 
 ```text
-PowerSavingPlan-Setup-1.0.0.exe
+PowerSavingPlan-Setup-1.0.1.exe
 ```
 
 默认安装位置：
@@ -37,10 +37,10 @@ C:\Program Files\PowerSavingPlan
 发布目录同时提供解压即用的压缩包：
 
 ```text
-PowerSavingPlan-Portable-1.0.0.zip
+PowerSavingPlan-Portable-1.0.1.zip
 ```
 
-解压后进入 `PowerSavingPlan-1.0.0` 文件夹，直接双击 `PowerSavingPlan.exe` 打开界面，也可以使用同目录的 `PowerSavingPlan.exe -On` / `-Off`。便携版默认不写注册表、不创建快捷方式、不注册协议、不写卸载项，数据仍保存到 `%LocalAppData%\PowerSavingPlan`。
+解压后进入 `PowerSavingPlan-1.0.1` 文件夹，直接双击 `PowerSavingPlan.exe` 打开界面，也可以使用同目录的 `PowerSavingPlan.exe -On` / `-Off`。便携版默认不写注册表、不创建快捷方式、不注册协议、不写卸载项，数据仍保存到 `%LocalAppData%\PowerSavingPlan`。
 
 便携版限制：未注册协议时，系统通知（Toast）上的“调整功耗”按钮无法打开程序。需要该按钮时，可在当前用户下手动运行程序目录中的 `Repair.ps1` 做可选注册；注册后即不再属于零注册表状态，移动便携目录后需要重新运行 `Repair.ps1`。
 
@@ -66,13 +66,13 @@ PowerSavingPlan-Portable-1.0.0.zip
 需要先安装 Inno Setup 6，并确保已安装 .NET Framework 4.x。然后运行：
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\build\BuildPackage.ps1" -Version 1.0.0
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\build\BuildPackage.ps1" -Version 1.0.1
 ```
 
 脚本会使用 Windows 自带的 `csc.exe` 编译 `PowerSavingPlan.exe`，按固定白名单暂存运行文件，然后生成：
 
-- `build\dist\portable\PowerSavingPlan-Portable-1.0.0.zip`
-- `build\dist\installer\PowerSavingPlan-Setup-1.0.0.exe`
+- `build\dist\portable\PowerSavingPlan-Portable-1.0.1.zip`
+- `build\dist\installer\PowerSavingPlan-Setup-1.0.1.exe`
 - `build\dist\SHA256SUMS.txt`
 
 两种产物共用同一份白名单文件集合，不会包含测试脚本、历史备份 JSON、日志、优化大纲、工作台交接文档、快捷方式或构建源代码。
