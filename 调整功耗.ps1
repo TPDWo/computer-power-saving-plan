@@ -1251,7 +1251,7 @@ $customWatts.Add_KeyDown({
 $cancelButton.Add_Click({ Close-PowerMenu })
 $closeButton.Add_Click({ Close-PowerMenu })
 $headerGrid.Add_MouseLeftButtonDown({
-  $customPanel.Visibility = 'Collapsed'
+  if ($customPanel.Visibility -eq 'Visible') { [void](Set-CustomPanelExpanded -Expanded $false) }
   if ($_.LeftButton -eq [System.Windows.Input.MouseButtonState]::Pressed) {
     $window.DragMove()
     if ($window.IsVisible -and -not $script:isClosing) {
@@ -1278,14 +1278,23 @@ $window.Add_Deactivated({
   if ($script:isOpen -and -not $script:isClosing) { Close-PowerMenu }
 })
 function Save-PowerSettings {
-  param([string]$Path = $SettingsPath)
+  param(
+    [string]$Path = $SettingsPath,
+    [string]$LinkagePath = '',
+    [string]$LinkageMode = 'Manual'
+  )
   $value = if ($script:customMode) { $script:selectedWatts } else { [double]$wattSlider.Value }
   $reason = ''
   if (-not (Test-ValidWattsValue -Value $value -Reason ([ref]$reason))) {
     throw ('功耗设置无效：' + $reason)
   }
   $normalized = [math]::Round($value, $script:WattsMaxDecimals, [System.MidpointRounding]::AwayFromZero)
-  return (Save-PowerSettingsFile -Path $Path -MaximumTargetWatts $normalized -AutoAdjust ([bool]$autoToggle.IsChecked) -IsCustom ([bool]$script:customMode))
+  # 单独指定临时功耗路径时保持纯功耗保存，避免自检触碰正式联动配置。
+  if ([string]::IsNullOrWhiteSpace($LinkagePath)) {
+    return (Save-PowerSettingsFile -Path $Path -MaximumTargetWatts $normalized -AutoAdjust ([bool]$autoToggle.IsChecked) -IsCustom ([bool]$script:customMode))
+  }
+  $result = Save-UserPreferenceSettings -PowerPath $Path -MaximumTargetWatts $normalized -AutoAdjust ([bool]$autoToggle.IsChecked) -IsCustom ([bool]$script:customMode) -LinkagePath $LinkagePath -LinkageMode $LinkageMode
+  return $result.Power
 }
 
 $saveButton.Add_Click({
@@ -1296,8 +1305,7 @@ $saveButton.Add_Click({
     return
   }
   try {
-    $null = Save-PowerSettings
-    $null = Save-LinkageSettingsFile -Path $LinkageSettingsPath -Mode $script:selectedLinkageMode
+    $null = Save-PowerSettings -Path $SettingsPath -LinkagePath $LinkageSettingsPath -LinkageMode $script:selectedLinkageMode
     $script:savedLinkageMode = $script:selectedLinkageMode
     $script:LinkageLoadErrorMessage = ''
   }
@@ -1587,6 +1595,8 @@ if ($ValidateOnly) {
   if (-not (Confirm-CustomWatts)) { throw '有效自定义功耗19.5W未通过。' }
   if ($script:selectedWatts -ne 19.5 -or -not $script:customMode) { throw '自定义功耗未进入保存状态。' }
   $testSettingsPath = Join-Path $env:TEMP ('功耗设置自测_' + [guid]::NewGuid().ToString('N') + '.json')
+  $formalLinkageExisted = [System.IO.File]::Exists($LinkageSettingsPath)
+  $formalLinkageBytes = if ($formalLinkageExisted) { [System.IO.File]::ReadAllBytes($LinkageSettingsPath) } else { $null }
   try {
     $autoToggle.IsChecked = $false
     $null = Save-PowerSettings -Path $testSettingsPath
@@ -1596,6 +1606,14 @@ if ($ValidateOnly) {
     }
     if ([int]$testSaved.SchemaVersion -ne 2 -or [int]$testSaved.Revision -ne 1) {
       throw '配置未写入正确的架构版本或修订号。'
+    }
+    $formalLinkageExistsAfter = [System.IO.File]::Exists($LinkageSettingsPath)
+    if ($formalLinkageExistsAfter -ne $formalLinkageExisted) { throw '临时功耗自测改变了正式联动配置是否存在。' }
+    if ($formalLinkageExisted) {
+      $formalLinkageBytesAfter = [System.IO.File]::ReadAllBytes($LinkageSettingsPath)
+      if ([Convert]::ToBase64String($formalLinkageBytesAfter) -ne [Convert]::ToBase64String($formalLinkageBytes)) {
+        throw '临时功耗自测修改了正式联动配置。'
+      }
     }
   }
   finally {
@@ -1755,6 +1773,7 @@ if ($TrayHost) {
     if (-not $stateExists -and $null -ne $script:StateMissingSince -and ((Get-Date) - $script:StateMissingSince).TotalSeconds -ge $script:NotificationDrainSeconds) {
       $script:HostTimer.Stop()
       $script:isClosing = $true
+      try { [void](Complete-NotificationQueue -TrayIcon $script:HostTray -QueueDir $NotificationQueueDir -LogPath $LogPath) } catch { }
       $script:HostTray.Visible = $false
       Remove-Item -LiteralPath $ReadyPath, $SignalPath -Force -ErrorAction SilentlyContinue
       $window.Close()

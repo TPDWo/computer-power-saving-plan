@@ -359,16 +359,22 @@ try {
   $now = [DateTime]::UtcNow
   $aliveState = [pscustomobject]@{
     WorkerPid = $PID
+    WorkerInstanceId = 'config-receipt-test'
+    WorkerStartTimeUtc = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
     HeartbeatUtc = $now.ToString('o')
   }
   Assert-True (Test-PowerSettingsWorkerAlive -State $aliveState -NowUtc $now) '当前进程和新鲜心跳应判定为存活'
   $staleState = [pscustomobject]@{
     WorkerPid = $PID
+    WorkerInstanceId = 'config-receipt-test'
+    WorkerStartTimeUtc = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
     HeartbeatUtc = $now.AddSeconds(-31).ToString('o')
   }
   Assert-True (-not (Test-PowerSettingsWorkerAlive -State $staleState -NowUtc $now)) '超过 30 秒心跳应判定为不存活'
   $badHeartbeatState = [pscustomobject]@{
     WorkerPid = $PID
+    WorkerInstanceId = 'config-receipt-test'
+    WorkerStartTimeUtc = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
     HeartbeatUtc = '不是时间'
   }
   Assert-True (-not (Test-PowerSettingsWorkerAlive -State $badHeartbeatState -NowUtc $now)) '无效心跳应判定为不存活'
@@ -376,6 +382,8 @@ try {
   Assert-True (-not (Test-PowerSettingsWorkerAlive -State $missingPidState -NowUtc $now)) '缺少 PID 应判定为不存活'
   $deadPidState = [pscustomobject]@{
     WorkerPid = 2147483647
+    WorkerInstanceId = 'config-receipt-test'
+    WorkerStartTimeUtc = $now.ToString('o')
     HeartbeatUtc = $now.ToString('o')
   }
   Assert-True (-not (Test-PowerSettingsWorkerAlive -State $deadPidState -NowUtc $now)) '不存在的进程应判定为不存活'

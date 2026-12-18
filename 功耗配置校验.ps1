@@ -352,12 +352,24 @@ function Test-PowerSettingsWorkerAlive {
   )
   if ($null -eq $State) { return $false }
   $pidRaw = Get-PowerSettingsPropertyValue -Object $State -Name 'WorkerPid'
+  $instanceRaw = Get-PowerSettingsPropertyValue -Object $State -Name 'WorkerInstanceId'
+  $startRaw = Get-PowerSettingsPropertyValue -Object $State -Name 'WorkerStartTimeUtc'
   $heartbeatRaw = Get-PowerSettingsPropertyValue -Object $State -Name 'HeartbeatUtc'
   if ($null -eq $pidRaw -or $null -eq $heartbeatRaw) { return $false }
+  if ([string]::IsNullOrWhiteSpace([string]$instanceRaw) -or [string]::IsNullOrWhiteSpace([string]$startRaw)) { return $false }
   $workerPid = 0
   if (-not [int]::TryParse([string]$pidRaw, [ref]$workerPid) -or $workerPid -le 0) { return $false }
   $process = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
-  if ($null -eq $process) { return $false }
+  if ($null -eq $process -or [string]$process.ProcessName -notin @('powershell', 'pwsh')) { return $false }
+  try {
+    $recordedStart = ConvertTo-PowerSettingsUtcDateTime -Value $startRaw
+    if ($null -eq $recordedStart) { return $false }
+    $actualStart = $process.StartTime.ToUniversalTime()
+    if ([math]::Abs(($actualStart - $recordedStart).TotalSeconds) -gt 2.0) { return $false }
+  }
+  catch {
+    return $false
+  }
   $heartbeat = ConvertTo-PowerSettingsUtcDateTime -Value $heartbeatRaw
   if ($null -eq $heartbeat) { return $false }
   $ageSeconds = ($NowUtc.ToUniversalTime() - $heartbeat).TotalSeconds

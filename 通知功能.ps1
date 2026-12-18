@@ -260,3 +260,22 @@ function Invoke-NotificationQueue {
   }
   return $processed
 }
+
+function Complete-NotificationQueue {
+  param(
+    [object]$TrayIcon = $null,
+    [string]$QueueDir = $NotificationQueueDir,
+    [int]$BatchSize = 20,
+    [int]$MaxBatches = 4,
+    [string]$LogPath = $NotificationLogPath
+  )
+  if ($BatchSize -lt 1) { $BatchSize = 1 }
+  if ($MaxBatches -lt 1) { $MaxBatches = 1 }
+  $total = 0
+  for ($batch = 0; $batch -lt $MaxBatches; $batch++) {
+    $processed = Invoke-NotificationQueue -TrayIcon $TrayIcon -QueueDir $QueueDir -MaxPerTick $BatchSize -LogPath $LogPath
+    $total += [int]$processed
+    if ($processed -lt $BatchSize) { break }
+  }
+  return $total
+}

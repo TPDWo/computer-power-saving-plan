@@ -132,6 +132,64 @@ function Save-LinkageSettingsFile {
   return $settings
 }
 
+function Save-UserPreferenceSettings {
+  param(
+    [Parameter(Mandatory = $true)][string]$PowerPath,
+    [Parameter(Mandatory = $true)][double]$MaximumTargetWatts,
+    [Parameter(Mandatory = $true)][bool]$AutoAdjust,
+    [bool]$IsCustom = $false,
+    [Parameter(Mandatory = $true)][string]$LinkagePath,
+    [Parameter(Mandatory = $true)][string]$LinkageMode
+  )
+  if ([string]::Equals([System.IO.Path]::GetFullPath($PowerPath), [System.IO.Path]::GetFullPath($LinkagePath), [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw '功耗设置与联动设置不能写入同一个文件。'
+  }
+  $settingsLock = Enter-NamedMutex -Name 'Local\DoubaoBatterySaver.SettingsTransaction' -TimeoutSeconds 10
+  if ($null -eq $settingsLock) { throw '另一个设置保存操作尚未完成，请稍后重试。' }
+  $powerExisted = $false
+  $powerBackupPath = $null
+  $restoreTempPath = $null
+  $replaceBackupPath = $null
+  try {
+    $powerExisted = [System.IO.File]::Exists($PowerPath)
+    if ($powerExisted) {
+      $powerBackupPath = $PowerPath + '.transaction.' + [guid]::NewGuid().ToString('N') + '.bak'
+      [System.IO.File]::Copy($PowerPath, $powerBackupPath, $false)
+    }
+    $powerResult = Save-PowerSettingsFile -Path $PowerPath -MaximumTargetWatts $MaximumTargetWatts -AutoAdjust $AutoAdjust -IsCustom $IsCustom
+    try {
+      $linkageResult = Save-LinkageSettingsFile -Path $LinkagePath -Mode $LinkageMode
+    }
+    catch {
+      $saveError = $_.Exception.Message
+      try {
+        if ($powerExisted) {
+          $restoreTempPath = $PowerPath + '.rollback.' + [guid]::NewGuid().ToString('N') + '.tmp'
+          [System.IO.File]::Copy($powerBackupPath, $restoreTempPath, $false)
+          $replaceBackupPath = $restoreTempPath + '.bak'
+          [System.IO.File]::Replace($restoreTempPath, $PowerPath, $replaceBackupPath)
+        }
+        elseif ([System.IO.File]::Exists($PowerPath)) {
+          [System.IO.File]::Delete($PowerPath)
+        }
+      }
+      catch {
+        throw ('联动设置保存失败，且功耗设置回滚失败：{0}；回滚原因：{1}' -f $saveError, $_.Exception.Message)
+      }
+      throw ('设置未保存，已恢复原功耗设置：' + $saveError)
+    }
+    return [pscustomobject]@{ Power = $powerResult; Linkage = $linkageResult }
+  }
+  finally {
+    foreach ($temporaryPath in @($powerBackupPath, $restoreTempPath, $replaceBackupPath)) {
+      if (-not [string]::IsNullOrWhiteSpace([string]$temporaryPath)) {
+        try { if ([System.IO.File]::Exists($temporaryPath)) { [System.IO.File]::Delete($temporaryPath) } } catch { }
+      }
+    }
+    Exit-NamedMutex $settingsLock
+  }
+}
+
 function Test-LinkageWaitingState {
   param([AllowNull()][object]$Mode, [AllowNull()][object]$Phase)
   $normalized = ConvertTo-LinkageMode -Mode $Mode
