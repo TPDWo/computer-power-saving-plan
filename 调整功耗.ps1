@@ -386,7 +386,26 @@ $xaml = @"
         </Canvas>
       </Grid>
 
-      <Border x:Name="AutoCard" Grid.Row="3" Margin="0,12,0,0" Padding="14,11" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
+      <Border x:Name="CustomPanel" Grid.Row="3" Margin="0,10,0,0"
+              Padding="10,9" CornerRadius="7" Background="$windowBrush" BorderBrush="$borderBrush" BorderThickness="1"
+              Visibility="Collapsed">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="52"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <TextBox x:Name="CustomWatts" Grid.Row="0" Grid.Column="0" Width="52" Height="30" Padding="2,0"
+                   VerticalContentAlignment="Center" TextAlignment="Center" Focusable="True" IsTabStop="True"
+                   Background="$inputBrush" Foreground="$textBrush" CaretBrush="$textBrush" BorderBrush="$borderBrush" FontSize="13"/>
+          <TextBlock Grid.Row="0" Grid.Column="1" Margin="6,0,8,0" VerticalAlignment="Center" Text="W" FontSize="12" Foreground="$secondaryBrush"/>
+          <Button x:Name="CustomAccept" Grid.Row="0" Grid.Column="2" Height="30" MinWidth="52" Padding="8,0" FontSize="11"
+                  HorizontalAlignment="Right" VerticalAlignment="Center" Content="确定"/>
+          <TextBlock x:Name="CustomError" Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,6,0,0"
+                     Foreground="#FFD13438" FontSize="10" Visibility="Collapsed" TextWrapping="Wrap" Text="请输入有效的瓦数。"/>
+        </Grid>
+      </Border>
+
+      <Border x:Name="AutoCard" Grid.Row="4" Margin="0,12,0,0" Padding="14,11" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
         <Grid>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Grid.Column="0" VerticalAlignment="Center">
@@ -411,7 +430,7 @@ $xaml = @"
         </Grid>
       </Border>
 
-      <Border x:Name="LinkageCard" Grid.Row="4" Margin="0,12,0,0" Padding="14,11" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
+      <Border x:Name="LinkageCard" Grid.Row="5" Margin="0,12,0,0" Padding="14,11" CornerRadius="8" Background="$cardBrush" BorderBrush="$borderBrush" BorderThickness="1">
         <StackPanel>
           <TextBlock Text="运行模式" FontSize="13" FontWeight="SemiBold"/>
           <TextBlock x:Name="LinkageHint" Margin="0,3,0,0" FontSize="11" Foreground="$secondaryBrush" TextWrapping="Wrap" Text="仅使用 -On / -Off 控制，不读取供电状态；外部切走方案时重新应用。"/>
@@ -421,25 +440,6 @@ $xaml = @"
           </StackPanel>
           <TextBlock x:Name="LinkageModeStatus" Margin="0,6,0,0" FontSize="10" Foreground="$secondaryBrush" TextWrapping="Wrap" Text="当前设置：纯手动（下次开启生效）"/>
         </StackPanel>
-      </Border>
-
-      <Border x:Name="CustomPanel" Grid.Row="5" Margin="0,10,0,0"
-              Padding="10,9" CornerRadius="7" Background="$windowBrush" BorderBrush="$borderBrush" BorderThickness="1"
-              Visibility="Collapsed">
-        <Grid>
-          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="52"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/>
-          </Grid.ColumnDefinitions>
-          <TextBox x:Name="CustomWatts" Grid.Row="0" Grid.Column="0" Width="52" Height="30" Padding="2,0"
-                   VerticalContentAlignment="Center" TextAlignment="Center" Focusable="True" IsTabStop="True"
-                   Background="$inputBrush" Foreground="$textBrush" CaretBrush="$textBrush" BorderBrush="$borderBrush" FontSize="13"/>
-          <TextBlock Grid.Row="0" Grid.Column="1" Margin="6,0,8,0" VerticalAlignment="Center" Text="W" FontSize="12" Foreground="$secondaryBrush"/>
-          <Button x:Name="CustomAccept" Grid.Row="0" Grid.Column="2" Height="30" MinWidth="52" Padding="8,0" FontSize="11"
-                  HorizontalAlignment="Right" VerticalAlignment="Center" Content="确定"/>
-          <TextBlock x:Name="CustomError" Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,6,0,0"
-                     Foreground="#FFD13438" FontSize="10" Visibility="Collapsed" TextWrapping="Wrap" Text="请输入有效的瓦数。"/>
-        </Grid>
       </Border>
       <Grid x:Name="FooterGrid" Grid.Row="6" Margin="0,12,0,0" HorizontalAlignment="Right">
         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -761,6 +761,7 @@ function Reset-ConfigSaveState {
 
 $script:isClosing = $false
 $script:isOpen = $false
+$script:suppressLayoutRefresh = $false
 $script:finalLeft = 0.0
 $script:finalTop = 0.0
 $script:baseMenuWidth = $script:MenuLayoutBaseWidth
@@ -998,7 +999,7 @@ function Request-MenuLayoutRefresh {
   param(
     [ValidateSet('Preserve', 'PreserveBottom')][string]$PositionMode = 'Preserve'
   )
-  if ($script:isClosing -or -not $window.IsVisible -or -not $script:isOpen) { return }
+  if ($script:suppressLayoutRefresh -or $script:isClosing -or -not $window.IsVisible -or -not $script:isOpen) { return }
   if ($PositionMode -eq 'PreserveBottom') {
     $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Render, [System.Action]{
       Refresh-MenuLayout -PositionMode 'PreserveBottom' -MonitorMode 'Current'
@@ -1138,13 +1139,21 @@ function Set-CustomPanelExpanded {
     $script:customPanelAnchorLeft = $null
     $script:customPanelAnchorBottom = $null
   }
-  if ($Expanded) {
-    $customPanel.Visibility = 'Visible'
+  $script:suppressLayoutRefresh = $true
+  try {
+    if ($Expanded) {
+      $customPanel.Visibility = 'Visible'
+    }
+    else {
+      $customPanel.Visibility = 'Collapsed'
+    }
+    if ($window.IsVisible -and -not $script:isClosing) {
+      Refresh-MenuLayout -PositionMode 'PreserveBottom' -MonitorMode 'Current'
+    }
   }
-  else {
-    $customPanel.Visibility = 'Collapsed'
+  finally {
+    $script:suppressLayoutRefresh = $false
   }
-  Request-MenuLayoutRefresh -PositionMode 'PreserveBottom'
   return $true
 }
 
@@ -1182,7 +1191,9 @@ $customButton.Add_Click({
       [void]$customWatts.Focus()
       [void][System.Windows.Input.Keyboard]::Focus($customWatts)
       $customWatts.SelectAll()
-      try { $customPanel.BringIntoView() } catch { }
+      try {
+        if ($menuScroll.ScrollableHeight -gt 0) { $customPanel.BringIntoView() }
+      } catch { }
     }
   }) | Out-Null
 })
@@ -1465,8 +1476,8 @@ if ($ValidateOnly) {
       $menuScroll.HorizontalScrollBarVisibility -ne [System.Windows.Controls.ScrollBarVisibility]::Auto) {
     throw '滚动容器未设置为按需显示滚动条。'
   }
-  if ([System.Windows.Controls.Grid]::GetRow($linkageCard) -ne 4 -or [System.Windows.Controls.Grid]::GetRow($customPanel) -ne 5 -or $customPanel.Margin.Top -lt 0 -or $customPanel.Margin.Left -lt 0) {
-    throw '运行模式卡片或自定义功耗面板的行布局不正确。'
+  if ([System.Windows.Controls.Grid]::GetRow($customPanel) -ne 3 -or [System.Windows.Controls.Grid]::GetRow($autoCard) -ne 4 -or [System.Windows.Controls.Grid]::GetRow($linkageCard) -ne 5 -or $customPanel.Margin.Top -lt 0 -or $customPanel.Margin.Left -lt 0) {
+    throw '自定义功耗面板应位于自动调节卡片上方，运行模式卡片或面板边距不正确。'
   }
   if ($null -eq $modeManualRadio -or $null -eq $modeToolboxRadio -or $null -eq $linkageHint -or $null -eq $linkageModeStatus) {
     throw '运行模式卡片控件未正确加载。'
