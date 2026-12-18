@@ -214,7 +214,7 @@ function Set-PowerSavingShortcut {
       $expectedValue = [string]$spec.$field
       $actualValue = [string]$written.$field
       if (-not [string]::Equals($expectedValue, $actualValue, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $diff += ($field + '：期望=[' + $expectedValue + '] 实际=[' + $actualValue + ']')
+        $diff += ($field + '：期望=[' + [Uri]::EscapeDataString($expectedValue) + '] 实际=[' + [Uri]::EscapeDataString($actualValue) + ']')
       }
     }
     throw ("写入快捷方式后校验失败：$ShortcutPath。" + ($diff -join '；'))

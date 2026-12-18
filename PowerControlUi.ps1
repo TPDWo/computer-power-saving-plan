@@ -37,7 +37,13 @@ if (-not $ValidateOnly -and -not $AnimationSelfTest -and -not $UiLaunchRequested
   exit 0
 }
 
-$AppPaths = Get-PowerSavingPlanPaths -ProgramRoot $PSScriptRoot
+$probeDataRoot = ''
+if ($StatusProbe) {
+  # 探针只读：允许测试用环境变量隔离数据目录，即使当前进程是管理员。
+  $probeDataRoot = [System.Environment]::GetEnvironmentVariable('POWER_SAVING_PLAN_DATA_ROOT', 'Process')
+  if ([string]::IsNullOrWhiteSpace($probeDataRoot)) { $probeDataRoot = '' }
+}
+$AppPaths = Get-PowerSavingPlanPaths -ProgramRoot $PSScriptRoot -DataRoot $probeDataRoot
 $SettingsPath = $AppPaths.SettingsPath
 $LinkageSettingsPath = $AppPaths.LinkageSettingsPath
 $LogoPath = $AppPaths.LogoPath
