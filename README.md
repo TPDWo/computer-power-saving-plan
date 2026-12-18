@@ -79,7 +79,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\build\BuildPackage.ps
 
 ## 开源许可与代码签名
 
-本项目使用 MIT License。后续计划以开源项目身份申请 SignPath Foundation 免费代码签名；首个安装包和便携版 exe 尚未签名，Windows SmartScreen 可能提示未知发布者。代码签名申请需项目公开发布、持续维护并经审核，不保证通过。
+本项目使用 MIT License。
+
+本项目使用 SignPath.io 提供的免费代码签名，证书由 SignPath Foundation 颁发（free code signing provided by SignPath.io, certificate by SignPath Foundation）。在签名接入完成前，已发布的安装包和便携版 exe 尚未签名，Windows SmartScreen 可能提示未知发布者。
 
 ## 安全说明
 
