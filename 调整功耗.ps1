@@ -70,53 +70,16 @@ public static class BatteryMenuDpi {
 [BatteryMenuDpi]::Enable()
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml
 
-if (Test-Path -LiteralPath $SettingsPath) {
-  try {
-    $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $parsed = 0.0
-    $reason = ''
-    $rawWatts = $saved.MaximumTargetWatts
-    $wattsValid = $false
-    if ($rawWatts -is [string]) {
-      $wattsValid = ConvertTo-ValidWatts -Text $rawWatts -Value ([ref]$parsed) -Reason ([ref]$reason)
-    }
-    elseif ($null -ne $rawWatts) {
-      try {
-        $parsed = [double]$rawWatts
-        $wattsValid = Test-ValidWattsValue -Value $parsed -Reason ([ref]$reason)
-      }
-      catch {
-        $wattsValid = $false
-      }
-    }
-    if ($wattsValid) {
-      $watts = [math]::Round($parsed, $script:WattsMaxDecimals, [System.MidpointRounding]::AwayFromZero)
-    }
-    else {
-      $watts = $script:WattsDefault
-      $isCustom = $false
-    }
-    if ($null -ne $saved.AutoAdjust) {
-      if ($saved.AutoAdjust -is [bool]) {
-        $autoAdjust = [bool]$saved.AutoAdjust
-      }
-      elseif ([string]$saved.AutoAdjust -match '^(?i:true|false)$') {
-        $autoAdjust = [bool]::Parse([string]$saved.AutoAdjust)
-      }
-    }
-    if ($wattsValid) {
-      if ($null -ne $saved.IsCustom) {
-        $isCustom = [bool]$saved.IsCustom
-      }
-      else {
-        $isCustom = ($watts -lt 12 -or $watts -gt 24 -or ([math]::Abs($watts - [math]::Floor($watts)) -gt 1e-9) -or (([int][math]::Round($watts) % 2) -ne 0))
-      }
-    }
-  }
-  catch {
-    $watts = $script:WattsDefault
-    $isCustom = $false
-  }
+$script:InitialConfigResult = Read-PowerSettingsFile -Path $SettingsPath
+if ($script:InitialConfigResult.Success) {
+  $watts = [double]$script:InitialConfigResult.MaximumTargetWatts
+  $autoAdjust = [bool]$script:InitialConfigResult.AutoAdjust
+  $isCustom = [bool]$script:InitialConfigResult.IsCustom
+}
+else {
+  $watts = $script:WattsDefault
+  $autoAdjust = $true
+  $isCustom = $false
 }
 
 $personalize = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue
@@ -286,10 +249,12 @@ $xaml = @"
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
           </Grid.RowDefinitions>
           <TextBlock Grid.Row="0" Text="当前功耗软上限" FontSize="12" FontWeight="SemiBold" Foreground="$textBrush"/>
           <TextBlock x:Name="CapText" Grid.Row="1" Margin="0,2,0,0" Text="18 W" FontSize="34" FontWeight="SemiBold"/>
           <TextBlock x:Name="RuntimeText" Grid.Row="2" Margin="0,3,0,0" Text="设置将在下次开启省电时使用" FontSize="11" Foreground="$secondaryBrush"/>
+          <TextBlock x:Name="ConfigStatusText" Grid.Row="3" Margin="0,3,0,0" Text="省电未运行，保存后将在下次开启生效" FontSize="11" Foreground="$secondaryBrush" TextWrapping="Wrap"/>
         </Grid>
       </Border>
 
@@ -376,6 +341,7 @@ $rootBorder = $window.FindName('RootBorder')
 $menuScale = $window.FindName('MenuScale')
 $capText = $window.FindName('CapText')
 $runtimeText = $window.FindName('RuntimeText')
+$configStatusText = $window.FindName('ConfigStatusText')
 $wattSlider = $window.FindName('WattSlider')
 $tickCanvas = $window.FindName('TickCanvas')
 $customButton = $window.FindName('CustomButton')
@@ -390,11 +356,20 @@ $closeButton = $window.FindName('CloseButton')
 $headerGrid = $window.FindName('HeaderGrid')
 $script:selectedWatts = $watts
 $script:customMode = $isCustom
+$script:CurrentConfigResult = $script:InitialConfigResult
+$script:PendingSaveActive = $false
+$script:PendingSaveTimedOut = $false
+$script:PendingSaveSince = $null
+$script:PendingSaveTimeoutSeconds = 15
+$script:AutoCloseDueAt = $null
+$script:LoadingSettings = $true
+$script:ConfigStatusTimer = $null
 
 $customWatts.MaxLength = $script:WattsMaxTextLength
 $wattSlider.Value = [math]::Max(12, [math]::Min(24, $watts))
 $autoToggle.IsChecked = $autoAdjust
 $customWatts.Text = Format-Watts $watts
+$script:LoadingSettings = $false
 
 function Update-Display {
   $capText.Text = (Format-Watts $script:selectedWatts) + ' W'
@@ -413,12 +388,144 @@ function Update-TickPositions {
   }
 }
 
-if (Test-Path -LiteralPath $StatePath) {
+function Load-PowerSettingsFromDisk {
+  $result = Read-PowerSettingsFile -Path $SettingsPath
+  $script:LoadingSettings = $true
   try {
-    $state = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $runtimeText.Text = '当前目标 {0:0.#} W · CPU 上限 {1}%' -f [double]$state.TargetWatts, [int]$state.CurrentMax
+    if ($result.Success) {
+      $script:selectedWatts = [double]$result.MaximumTargetWatts
+      $script:customMode = [bool]$result.IsCustom
+      $wattSlider.Value = [math]::Max(12, [math]::Min(24, [double]$result.MaximumTargetWatts))
+      $autoToggle.IsChecked = [bool]$result.AutoAdjust
+      $customWatts.Text = Format-Watts ([double]$result.MaximumTargetWatts)
+    }
+    else {
+      $script:selectedWatts = [double]$script:WattsDefault
+      $script:customMode = $false
+      $wattSlider.Value = [math]::Max(12, [math]::Min(24, [double]$script:WattsDefault))
+      $autoToggle.IsChecked = $true
+      $customWatts.Text = Format-Watts ([double]$script:WattsDefault)
+    }
+    $customPanel.Visibility = 'Collapsed'
+    $customError.Visibility = 'Collapsed'
+    $script:CurrentConfigResult = $result
+    Update-Display
   }
-  catch { }
+  finally {
+    $script:LoadingSettings = $false
+  }
+  return $result
+}
+
+function Get-UiRuntimeSnapshot {
+  $exists = Test-Path -LiteralPath $StatePath
+  $stateObject = $null
+  $readOk = $false
+  if ($exists) {
+    # 后台状态由 worker 原子替换，读取遇到瞬时占用时短暂重试，避免界面闪烁为“未运行”。
+    for ($attempt = 0; $attempt -lt 4 -and -not $readOk; $attempt++) {
+      try {
+        if (-not (Test-Path -LiteralPath $StatePath)) { $exists = $false; break }
+        $stateObject = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -ne $stateObject) { $readOk = $true }
+      }
+      catch { }
+      if (-not $readOk -and $attempt -lt 3) { Start-Sleep -Milliseconds 30 }
+    }
+  }
+  if (-not $exists -and -not $readOk) { $exists = Test-Path -LiteralPath $StatePath }
+  $workerAlive = $false
+  if ($readOk) {
+    $workerAlive = Test-PowerSettingsWorkerAlive -State $stateObject
+  }
+  return [pscustomobject]@{
+    Exists = $exists
+    ReadOk = $readOk
+    State = $stateObject
+    WorkerAlive = $workerAlive
+  }
+}
+
+function Update-ConfigStatusDisplay {
+  $snapshot = Get-UiRuntimeSnapshot
+  if ($snapshot.Exists -and -not $snapshot.ReadOk) {
+    # 状态文件存在但暂时无法解析时保留上一次显示和保存等待状态，下一轮再刷新。
+    return
+  }
+  if ($snapshot.ReadOk) {
+    try {
+      $runtimeText.Text = '当前目标 {0:0.#} W · CPU 上限 {1}%' -f [double]$snapshot.State.TargetWatts, [int]$snapshot.State.CurrentMax
+    }
+    catch { }
+  }
+  elseif (-not $script:PendingSaveActive) {
+    $runtimeText.Text = '省电未运行，设置将在下次开启时使用'
+  }
+
+  if ($null -eq $script:CurrentConfigResult) {
+    $script:CurrentConfigResult = Read-PowerSettingsFile -Path $SettingsPath
+  }
+
+  $waitSeconds = 0.0
+  if ($script:PendingSaveActive -and $null -ne $script:PendingSaveSince) {
+    $waitSeconds = ((Get-Date) - $script:PendingSaveSince).TotalSeconds
+  }
+  if ($script:PendingSaveTimedOut) {
+    $waitSeconds = $script:PendingSaveTimeoutSeconds
+  }
+
+  $statusResult = Get-PowerSettingsReceiptStatus -Settings $script:CurrentConfigResult -State $snapshot.State -StateExists $snapshot.Exists -WorkerAlive $snapshot.WorkerAlive -WaitSeconds $waitSeconds -TimeoutSeconds $script:PendingSaveTimeoutSeconds
+  $statusText = [string]$statusResult.Text
+  if ($script:PendingSaveActive -and $statusResult.Status -eq 'Idle' -and $snapshot.Exists -and -not $snapshot.WorkerAlive) {
+    $statusText = '省电已停止，设置将在下次开启时生效'
+  }
+  Set-ConfigStatusText -Text $statusText
+
+  if ($script:PendingSaveActive) {
+    if ($statusResult.Status -eq 'Applied') {
+      if (-not $script:PendingSaveTimedOut -and $null -eq $script:AutoCloseDueAt) {
+        $script:AutoCloseDueAt = (Get-Date).AddMilliseconds(800)
+      }
+    }
+    elseif ($statusResult.Status -eq 'ApplyFailed' -or $statusResult.Status -eq 'UnknownLegacy') {
+      $script:PendingSaveActive = $false
+      $script:PendingSaveTimedOut = $false
+      $script:PendingSaveSince = $null
+      $saveButton.Content = '保存设置'
+      $saveButton.IsEnabled = $true
+    }
+    elseif ($statusResult.Status -eq 'Timeout') {
+      if (-not $script:PendingSaveTimedOut) {
+        $script:PendingSaveTimedOut = $true
+        $saveButton.Content = '保存设置'
+        $saveButton.IsEnabled = $true
+      }
+    }
+    elseif ($statusResult.Status -eq 'Idle') {
+      $script:PendingSaveActive = $false
+      $script:PendingSaveSince = $null
+      $saveButton.Content = '保存设置'
+      $saveButton.IsEnabled = $true
+      if ($snapshot.Exists) {
+        Set-ConfigStatusText -Text '省电已停止，设置将在下次开启时生效'
+      }
+    }
+  }
+
+  if ($null -ne $script:AutoCloseDueAt -and (Get-Date) -ge $script:AutoCloseDueAt) {
+    $script:AutoCloseDueAt = $null
+    Close-PowerMenu
+  }
+}
+
+function Reset-ConfigSaveState {
+  $script:PendingSaveActive = $false
+  $script:PendingSaveTimedOut = $false
+  $script:PendingSaveSince = $null
+  $script:AutoCloseDueAt = $null
+  $saveButton.Content = '保存设置'
+  $saveButton.IsEnabled = $true
+  $cancelButton.IsEnabled = $true
 }
 
 $script:isClosing = $false
@@ -494,6 +601,16 @@ function Request-MenuLayoutRefresh {
   }) | Out-Null
 }
 
+function Set-ConfigStatusText {
+  param([string]$Text)
+  $newText = [string]$Text
+  if ($configStatusText.Text -eq $newText) { return }
+  $configStatusText.Text = $newText
+  if ($window.IsVisible -and -not $script:isClosing) {
+    Request-MenuLayoutRefresh
+  }
+}
+
 function Close-PowerMenu {
   if ($script:isClosing) { return }
   $script:isClosing = $true
@@ -513,14 +630,13 @@ function Close-PowerMenu {
   $slideOut.EasingFunction = $ease
   $fadeOut.Add_Completed({
     $customPanel.Visibility = 'Collapsed'
+    if ($null -ne $script:ConfigStatusTimer) { $script:ConfigStatusTimer.Stop() }
+    Reset-ConfigSaveState
     if ($TrayHost) {
       $window.Hide()
       $window.Opacity = 0
       $script:isOpen = $false
       $script:isClosing = $false
-      $saveButton.Content = '保存设置'
-      $saveButton.IsEnabled = $true
-      $cancelButton.IsEnabled = $true
     }
     else {
       $window.Close()
@@ -530,7 +646,16 @@ function Close-PowerMenu {
   $window.BeginAnimation([System.Windows.Window]::LeftProperty, $slideOut)
 }
 
+$script:ConfigStatusTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:ConfigStatusTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+$script:ConfigStatusTimer.Add_Tick({
+  if ($window.IsVisible -and -not $script:isClosing) {
+    Update-ConfigStatusDisplay
+  }
+})
+
 $wattSlider.Add_ValueChanged({
+  if ($script:LoadingSettings) { return }
   # 移动滑块会放弃尚未确认的自定义输入。
   $customPanel.Visibility = 'Collapsed'
   $script:selectedWatts = [double]$wattSlider.Value
@@ -673,13 +798,7 @@ function Save-PowerSettings {
     throw ('功耗设置无效：' + $reason)
   }
   $normalized = [math]::Round($value, $script:WattsMaxDecimals, [System.MidpointRounding]::AwayFromZero)
-  $settings = [pscustomobject]@{
-    MaximumTargetWatts = $normalized
-    AutoAdjust = [bool]$autoToggle.IsChecked
-    IsCustom = $script:customMode
-    UpdatedAt = [DateTimeOffset]::Now.ToString('o')
-  }
-  Write-AtomicJsonFile -Path $Path -Object $settings
+  return (Save-PowerSettingsFile -Path $Path -MaximumTargetWatts $normalized -AutoAdjust ([bool]$autoToggle.IsChecked) -IsCustom ([bool]$script:customMode))
 }
 
 $saveButton.Add_Click({
@@ -689,16 +808,44 @@ $saveButton.Add_Click({
     return
   }
   try {
-    Save-PowerSettings
+    $null = Save-PowerSettings
   }
   catch {
-    $runtimeText.Text = '保存失败：' + $_.Exception.Message
+    Set-ConfigStatusText -Text ('保存失败：' + $_.Exception.Message)
     return
   }
-  $saveButton.Content = '已保存'
-  $saveButton.IsEnabled = $false
-  $cancelButton.IsEnabled = $false
-  Close-PowerMenu
+
+  $script:CurrentConfigResult = Read-PowerSettingsFile -Path $SettingsPath
+  if (-not $script:CurrentConfigResult.Success) {
+    Set-ConfigStatusText -Text ('保存失败：' + [string]$script:CurrentConfigResult.ErrorMessage)
+    return
+  }
+
+  $script:PendingSaveTimedOut = $false
+  $script:PendingSaveSince = $null
+  $script:AutoCloseDueAt = $null
+  $snapshot = Get-UiRuntimeSnapshot
+  if ($snapshot.WorkerAlive) {
+    $script:PendingSaveActive = $true
+    $script:PendingSaveSince = Get-Date
+    $saveButton.Content = '已保存，等待应用…'
+    $saveButton.IsEnabled = $false
+    Update-ConfigStatusDisplay
+    if ($null -ne $script:ConfigStatusTimer -and -not $script:ConfigStatusTimer.IsEnabled) {
+      $script:ConfigStatusTimer.Start()
+    }
+  }
+  else {
+    $script:PendingSaveActive = $false
+    $saveButton.Content = '已保存'
+    $saveButton.IsEnabled = $false
+    Update-ConfigStatusDisplay
+    Set-ConfigStatusText -Text '已保存，省电未运行，下次开启时生效'
+    $script:AutoCloseDueAt = (Get-Date).AddMilliseconds(1000)
+    if ($null -ne $script:ConfigStatusTimer -and -not $script:ConfigStatusTimer.IsEnabled) {
+      $script:ConfigStatusTimer.Start()
+    }
+  }
 })
 
 function Start-OpenAnimation {
@@ -730,6 +877,10 @@ function Start-OpenAnimation {
   $window.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fadeIn)
   $window.BeginAnimation([System.Windows.Window]::LeftProperty, $slideIn)
   $script:isOpen = $true
+  if ($null -ne $script:ConfigStatusTimer -and -not $script:ConfigStatusTimer.IsEnabled) {
+    $script:ConfigStatusTimer.Start()
+  }
+  Update-ConfigStatusDisplay
   if ($AnimationSelfTest) {
     $customPanel.Visibility = 'Visible'
     $customWatts.Text = '19.5'
@@ -746,6 +897,7 @@ $window.Add_IsVisibleChanged({
 })
 $wattSlider.Add_SizeChanged({ Update-TickPositions })
 Update-Display
+Update-ConfigStatusDisplay
 
 function Unregister-DisplayHandlers {
   if ($null -ne $script:displaySettingsHandler) {
@@ -766,7 +918,10 @@ if ($null -ne $window.GetType().GetEvent('DpiChanged')) {
     Request-MenuLayoutRefresh
   })
 }
-$window.Add_Closed({ Unregister-DisplayHandlers })
+$window.Add_Closed({
+  if ($null -ne $script:ConfigStatusTimer) { $script:ConfigStatusTimer.Stop() }
+  Unregister-DisplayHandlers
+})
 
 if ($ValidateOnly) {
   Update-MenuScale
@@ -808,10 +963,13 @@ if ($ValidateOnly) {
   $testSettingsPath = Join-Path $env:TEMP ('功耗设置自测_' + [guid]::NewGuid().ToString('N') + '.json')
   try {
     $autoToggle.IsChecked = $false
-    Save-PowerSettings -Path $testSettingsPath
+    $null = Save-PowerSettings -Path $testSettingsPath
     $testSaved = Get-Content -LiteralPath $testSettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ([double]$testSaved.MaximumTargetWatts -ne 19.5 -or $testSaved.AutoAdjust -or -not $testSaved.IsCustom) {
       throw '自定义功耗保存后的内容不正确。'
+    }
+    if ([int]$testSaved.SchemaVersion -ne 2 -or [int]$testSaved.Revision -ne 1) {
+      throw '配置未写入正确的架构版本或修订号。'
     }
   }
   finally {
@@ -911,17 +1069,14 @@ if ($TrayHost) {
 
   function Show-PreloadedMenu {
     if ($script:isClosing) { return }
-    if (Test-Path -LiteralPath $StatePath) {
-      try {
-        $currentState = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-        $runtimeText.Text = '当前目标 {0:0.#} W · CPU 上限 {1}%' -f [double]$currentState.TargetWatts, [int]$currentState.CurrentMax
-      }
-      catch { }
-    }
     if (-not $window.IsVisible) {
+      [void](Load-PowerSettingsFromDisk)
+      Reset-ConfigSaveState
+      Update-ConfigStatusDisplay
       $window.Show()
     }
     else {
+      Update-ConfigStatusDisplay
       Refresh-MenuLayout
       $window.Activate()
     }
