@@ -393,7 +393,24 @@ function Request-PowerSavingWorkerStop {
     return $false
   }
   if ($null -eq $state) { return $false }
-  if (-not (Test-PowerSettingsWorkerAlive -State $state -NowUtc $NowUtc)) { return $false }
+  $alive = Test-PowerSettingsWorkerAlive -State $state -NowUtc $NowUtc
+  if (-not $alive) {
+    # 托盘宿主以普通权限运行时，读取提权 worker 的进程启动时间可能失败而误判未存活；
+    # 此时若状态文件身份字段完整、心跳在 30 秒内且 PID 仍是对应的 PowerShell 进程，则允许写入停止请求。
+    $heartbeatRaw = Get-PowerSettingsPropertyValue -Object $state -Name 'HeartbeatUtc'
+    $instanceRaw = Get-PowerSettingsPropertyValue -Object $state -Name 'WorkerInstanceId'
+    $startRaw = Get-PowerSettingsPropertyValue -Object $state -Name 'WorkerStartTimeUtc'
+    $heartbeat = ConvertTo-PowerSettingsUtcDateTime -Value $heartbeatRaw
+    if ($null -eq $heartbeat) { return $false }
+    $ageSeconds = ($NowUtc.ToUniversalTime() - $heartbeat).TotalSeconds
+    if ($ageSeconds -lt -5 -or $ageSeconds -gt 30) { return $false }
+    if ([string]::IsNullOrWhiteSpace([string]$instanceRaw) -or [string]::IsNullOrWhiteSpace([string]$startRaw)) { return $false }
+    $workerPid = 0
+    $pidRaw = Get-PowerSettingsPropertyValue -Object $state -Name 'WorkerPid'
+    if (-not [int]::TryParse([string]$pidRaw, [ref]$workerPid) -or $workerPid -le 0) { return $false }
+    $process = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
+    if ($null -eq $process -or [string]$process.ProcessName -notin @('powershell', 'pwsh')) { return $false }
+  }
   Write-AtomicTextFile -Path $StopPath -Content 'stop'
   return $true
 }

@@ -12,12 +12,14 @@ $NotificationToastTag = 'PowerSavingPlanStatus'
 $NotificationCircuitState = @{
   ToastOpen = $false
   ToastFailureLogged = $false
+  ToastClearFailureLogged = $false
   BalloonFailureLogged = $false
 }
 
 function Reset-NotificationCircuit {
   $NotificationCircuitState.ToastOpen = $false
   $NotificationCircuitState.ToastFailureLogged = $false
+  $NotificationCircuitState.ToastClearFailureLogged = $false
   $NotificationCircuitState.BalloonFailureLogged = $false
 }
 
@@ -195,6 +197,25 @@ function Show-SystemToastNotification {
   [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($NotificationToastAppId).Show($toast)
 }
 
+function Clear-SystemToastNotification {
+  param(
+    [string]$LogPath = $NotificationLogPath
+  )
+  # 清除本程序固定 Tag/Group 的旧系统通知，避免新 Toast 发送失败时通知中心残留上一状态。
+  try {
+    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+    [Windows.UI.Notifications.ToastNotificationManager]::History.Remove($NotificationToastTag, $NotificationToastTag, $NotificationToastAppId)
+    return $true
+  }
+  catch {
+    if (-not $NotificationCircuitState.ToastClearFailureLogged) {
+      $NotificationCircuitState.ToastClearFailureLogged = $true
+      Write-NotificationDiagnostic -Message ("清理旧系统通知失败：{0}" -f $_.Exception.Message) -LogPath $LogPath
+    }
+    return $false
+  }
+}
+
 function Show-NotificationBalloon {
   param(
     [string]$Title,
@@ -222,6 +243,8 @@ function Show-NotificationNow {
     }
     catch {
       $NotificationCircuitState.ToastOpen = $true
+      # 新 Toast 发送失败时旧通知不会被同 Tag 覆盖，必须先清掉旧状态通知再降级为气泡。
+      [void](Clear-SystemToastNotification -LogPath $LogPath)
       if (-not $NotificationCircuitState.ToastFailureLogged) {
         $NotificationCircuitState.ToastFailureLogged = $true
         Write-NotificationDiagnostic -Message ("Toast通知失败，本托盘会话后续改用气泡提示：{0}" -f $_.Exception.Message) -LogPath $LogPath

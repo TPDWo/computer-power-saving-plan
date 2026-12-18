@@ -88,15 +88,45 @@ function Write-SignalFile {
   catch { }
 }
 
+function Write-TrayHostLog {
+  param([string]$Message)
+  try {
+    if ([string]::IsNullOrWhiteSpace($LogPath)) { return }
+    $logDirectory = Split-Path -Parent $LogPath
+    if (-not [string]::IsNullOrWhiteSpace($logDirectory) -and -not [System.IO.Directory]::Exists($logDirectory)) {
+      [void][System.IO.Directory]::CreateDirectory($logDirectory)
+    }
+    $line = '{0}  [托盘] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+    [System.IO.File]::AppendAllText($LogPath, $line + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+  }
+  catch { }
+}
+
 if ($ShowRequest) {
-  $trayProbe = Enter-NamedMutex -Name $TrayMutexName -TimeoutSeconds 0
-  if ($null -eq $trayProbe) {
+  # 先确认托盘宿主进程与心跳健康，而不是只看互斥锁；刚启动的宿主留出短暂初始化时间。
+  if (-not (Test-TrayHostHealthy -ReadyPath $ReadyPath)) {
+    $readyDeadline = (Get-Date).AddMilliseconds(1500)
+    while (-not (Test-TrayHostHealthy -ReadyPath $ReadyPath) -and (Get-Date) -lt $readyDeadline) {
+      Start-Sleep -Milliseconds 100
+    }
+  }
+  if (Test-TrayHostHealthy -ReadyPath $ReadyPath) {
     if (Test-Path -LiteralPath $StatePath) {
       Write-SignalFile -Path $SignalPath -Content 'show'
     }
     exit 0
   }
-  Exit-NamedMutex $trayProbe
+  # 托盘宿主失联或半退出：结束已确认属于本程序的残留托盘进程，等待互斥锁释放后重建。
+  try {
+    $staleStopped = Stop-StalePowerSavingTrayHost -ReadyPath $ReadyPath -ScriptPath $PSCommandPath -MinimumAgeSeconds 1.0
+    if ($staleStopped) {
+      $mutexDeadline = (Get-Date).AddSeconds(2)
+      while ((Test-NamedMutexHeld -Name $TrayMutexName) -eq $true -and (Get-Date) -lt $mutexDeadline) {
+        Start-Sleep -Milliseconds 80
+      }
+    }
+  }
+  catch { }
   if (Test-Path -LiteralPath $StatePath) {
     $arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -TrayHost -ShowOnStart -UiLaunchRequested"
     Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -WindowStyle Hidden -ArgumentList $arguments | Out-Null
@@ -1761,6 +1791,31 @@ if ($TrayHost) {
     exit 0
   }
   try {
+  $script:TraySessionExited = $false
+  function Exit-TraySession {
+    param([string]$Reason = '')
+    if ($script:TraySessionExited) { return }
+    $script:TraySessionExited = $true
+    $script:isClosing = $true
+    Write-TrayHostLog ('托盘宿主退出：' + $Reason + ' PID=' + $PID)
+    try { if ($null -ne $script:HostTimer) { $script:HostTimer.Stop() } } catch { }
+    try { if ($null -ne $script:ConfigStatusTimer) { $script:ConfigStatusTimer.Stop() } } catch { }
+    try { if ($null -ne $script:HostTray) { $script:HostTray.Visible = $false } } catch { }
+    try { if ($null -ne $script:HostTray) { $script:HostTray.Dispose() } } catch { }
+    $script:HostTray = $null
+    try { if ($null -ne $script:HostTrayMenu) { $script:HostTrayMenu.Dispose() } } catch { }
+    $script:HostTrayMenu = $null
+    try { Remove-Item -LiteralPath $ReadyPath, $SignalPath -Force -ErrorAction SilentlyContinue } catch { }
+    try { if ($null -ne $window) { $window.Hide() } } catch { }
+    try { [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown() } catch { }
+  }
+  function Stop-TrayProcessNow {
+    param([string]$Reason = '')
+    # 先完成日志、文件与托盘资源清理，再由操作系统立即结束当前进程，避免 PowerShell/WPF 退出收尾拖慢。
+    try { Write-TrayHostLog ('托盘宿主结束进程：' + $Reason + ' PID=' + $PID) } catch { }
+    try { [System.Diagnostics.Process]::GetCurrentProcess().Kill() } catch { }
+    [System.Environment]::Exit(0)
+  }
   Add-Type -AssemblyName System.Windows.Forms
   Add-Type -AssemblyName System.Drawing
 
@@ -1975,15 +2030,23 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
   $hostExitMenuItem.Padding = New-Object System.Windows.Forms.Padding(0)
   $hostExitMenuItem.Margin = New-Object System.Windows.Forms.Padding(0)
   $hostExitMenuItem.Add_Click({
-    if ($script:isClosing) { return }
+    if ($script:TraySessionExited) { return }
     # 若后台省电仍在运行，先写停止请求让 worker 恢复原电源方案，再退出托盘与窗口。
-    try { [void](Request-PowerSavingWorkerStop -StatePath $StatePath -StopPath $StopPath) } catch { }
-    $script:isClosing = $true
+    $stopRequested = $false
+    try { $stopRequested = [bool](Request-PowerSavingWorkerStop -StatePath $StatePath -StopPath $StopPath) } catch { }
+    if ($stopRequested) {
+      # worker 已改为 200ms 分段等待停止请求；最多等待 3 秒确认运行状态被清理。
+      $stopDeadline = (Get-Date).AddSeconds(3)
+      while ((Get-Date) -lt $stopDeadline) {
+        if (-not (Test-Path -LiteralPath $StatePath)) { break }
+        Start-Sleep -Milliseconds 100
+      }
+    }
     try { [void](Complete-NotificationQueue -TrayIcon $script:HostTray -QueueDir $NotificationQueueDir -LogPath $LogPath) } catch { }
-    $script:HostTray.Visible = $false
-    Remove-Item -LiteralPath $ReadyPath, $SignalPath -Force -ErrorAction SilentlyContinue
-    $window.Close()
-    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
+    Write-TrayHostLog ('托盘菜单关闭程序：stopRequested=' + [string]$stopRequested)
+    Exit-TraySession -Reason '菜单关闭程序'
+    Stop-TrayProcessNow -Reason '菜单关闭程序'
+    [System.Environment]::Exit(0)
   })
   [void]$script:HostTrayMenu.Items.Add($hostExitMenuItem)
   # ContextMenuStrip 默认自动宽度至少 128 且不随菜单项收缩，外包一层左侧 8px 空白导致文字偏左；
@@ -2011,9 +2074,11 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
     exit 0
   }
   $script:HostTray.Visible = $true
+  $script:LastTrayHeartbeatUtc = [DateTime]::UtcNow
   try {
     Ensure-PowerSavingPlanParentDirectory -FilePath $ReadyPath
-    Write-AtomicTextFile -Path $ReadyPath -Content ([string]$PID)
+    [void](Write-TrayHostReadyRecord -Path $ReadyPath -HeartbeatUtc $script:LastTrayHeartbeatUtc)
+    Write-TrayHostLog ('托盘宿主已就绪 PID=' + $PID)
   }
   catch { }
 
@@ -2022,6 +2087,13 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
   $script:HostTimer = New-Object System.Windows.Threading.DispatcherTimer
   $script:HostTimer.Interval = [TimeSpan]::FromMilliseconds(250)
   $script:HostTimer.Add_Tick({
+    # 每 2 秒刷新 ready 心跳，供 worker 和 -ShowRequest 判断托盘宿主是否仍健康。
+    $heartbeatNowUtc = [DateTime]::UtcNow
+    if (($heartbeatNowUtc - $script:LastTrayHeartbeatUtc).TotalSeconds -ge 2) {
+      $script:LastTrayHeartbeatUtc = $heartbeatNowUtc
+      try { [void](Write-TrayHostReadyRecord -Path $ReadyPath -HeartbeatUtc $heartbeatNowUtc) } catch { }
+    }
+
     $stateExists = Test-Path -LiteralPath $StatePath
     if ($stateExists) {
       $script:StateMissingSince = $null
@@ -2040,13 +2112,10 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
     catch { }
 
     if (-not $stateExists -and $null -ne $script:StateMissingSince -and ((Get-Date) - $script:StateMissingSince).TotalSeconds -ge $script:NotificationDrainSeconds) {
-      $script:HostTimer.Stop()
-      $script:isClosing = $true
       try { [void](Complete-NotificationQueue -TrayIcon $script:HostTray -QueueDir $NotificationQueueDir -LogPath $LogPath) } catch { }
-      $script:HostTray.Visible = $false
-      Remove-Item -LiteralPath $ReadyPath, $SignalPath -Force -ErrorAction SilentlyContinue
-      $window.Close()
-      [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
+      Exit-TraySession -Reason '状态文件消失超时'
+      Stop-TrayProcessNow -Reason '状态文件消失超时'
+      [System.Environment]::Exit(0)
       return
     }
   })
@@ -2060,16 +2129,21 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
     [System.Windows.Threading.Dispatcher]::Run()
   }
   finally {
-    $script:HostTimer.Stop()
-    $script:HostTray.Visible = $false
-    $script:HostTray.Dispose()
-    Unregister-DisplayHandlers
-    Remove-Item -LiteralPath $ReadyPath, $SignalPath -Force -ErrorAction SilentlyContinue
+    if (-not $script:TraySessionExited) {
+      $script:TraySessionExited = $true
+      try { if ($null -ne $script:HostTimer) { $script:HostTimer.Stop() } } catch { }
+      try { if ($null -ne $script:HostTray) { $script:HostTray.Visible = $false; $script:HostTray.Dispose() } } catch { }
+      $script:HostTray = $null
+      try { Unregister-DisplayHandlers } catch { }
+      Remove-Item -LiteralPath $ReadyPath, $SignalPath -Force -ErrorAction SilentlyContinue
+    }
   }
   }
   finally {
     Exit-NamedMutex $trayLock
   }
+  # 清理完成后强制结束进程，避免 WPF/WinForms 后台线程让托盘宿主半退出残留。
+  [System.Environment]::Exit(0)
   exit 0
 }
 

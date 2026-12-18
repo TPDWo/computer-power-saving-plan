@@ -51,6 +51,19 @@ try {
   Assert-True (-not [bool]$requested) '心跳过期的 worker 不应接受停止请求'
   Assert-True (-not [System.IO.File]::Exists($stopPath)) '心跳过期时不留下停止请求'
 
+  # 提权 worker 的进程启动时间在普通权限托盘侧可能无法读取；心跳新鲜且 PID 仍是 PowerShell 时应仍允许写停止请求。
+  $permissionFallbackState = [ordered]@{
+    WorkerPid = $PID
+    WorkerInstanceId = 'stop-request-permission-fallback'
+    WorkerStartTimeUtc = $now.AddHours(1).ToString('o')
+    HeartbeatUtc = $now.AddSeconds(-2).ToString('o')
+  }
+  [System.IO.File]::WriteAllText($statePath, ($permissionFallbackState | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($true)))
+  $requested = Request-PowerSavingWorkerStop -StatePath $statePath -StopPath $stopPath -NowUtc $now
+  Assert-True ([bool]$requested) '启动时间无法校验但心跳新鲜时应接受停止请求'
+  Assert-True ([System.IO.File]::Exists($stopPath)) '权限兼容路径仍写入停止请求文件'
+  Remove-Item -LiteralPath $stopPath -Force
+
   [System.IO.File]::WriteAllText($statePath, '{ 不是合法 JSON', (New-Object System.Text.UTF8Encoding($true)))
   $requested = Request-PowerSavingWorkerStop -StatePath $statePath -StopPath $stopPath -NowUtc $now
   Assert-True (-not [bool]$requested) '损坏的状态文件不应触发停止请求'

@@ -49,6 +49,11 @@ $SettingsPath = $AppPaths.SettingsPath
 $LinkageSettingsPath = $AppPaths.LinkageSettingsPath
 $LinkageRearmPath = $AppPaths.LinkageRearmPath
 $UiHostLauncherPath = $AppPaths.UiHostLauncherPath
+$TrayHostReadyPath = $AppPaths.ReadyPath
+$TrayHostScriptPath = Join-Path $PSScriptRoot 'PowerControlUi.ps1'
+$TrayHealthCheckIntervalSeconds = 2
+$TrayLaunchGraceSeconds = 6
+$TrayRestartCooldownSeconds = 10
 $SampleSeconds = 5
 $AdjustSeconds = 30
 $SchemeCheckSeconds = 30
@@ -298,7 +303,16 @@ function Update-WorkerConfigReceipt {
 
 function Wait-WorkerInterval {
   param([double]$Seconds)
-  Start-Sleep -Seconds $Seconds
+  # 分段等待并优先响应停止请求，使托盘“关闭程序”后 worker 能在 1 秒内开始恢复电源方案。
+  if ($Seconds -le 0) { return }
+  $deadline = (Get-Date).AddSeconds($Seconds)
+  while ($true) {
+    if (Test-Path -LiteralPath $StopPath) { return }
+    $remainingMs = ($deadline - (Get-Date)).TotalMilliseconds
+    if ($remainingMs -le 0) { return }
+    $sleepMs = [int][math]::Min(200.0, $remainingMs)
+    if ($sleepMs -gt 0) { Start-Sleep -Milliseconds $sleepMs }
+  }
 }
 
 function Initialize-TrayIcon {
@@ -1396,6 +1410,8 @@ function Start-Worker {
 
     $workerInstanceId = [guid]::NewGuid().ToString('N')
     Clear-NotificationQueue -QueueDir $NotificationQueueDir
+    # 启动时主动移除上一轮“动态省电已关闭”等旧系统通知，避免 Toast 不可用时旧状态残留在通知中心。
+    try { [void](Clear-SystemToastNotification -LogPath $LogPath) } catch { }
 
     try {
       $setup = New-PowerSavingSetup -WorkerInstanceId $workerInstanceId -InitialCpuMax $initialCpuMax
@@ -1476,6 +1492,7 @@ function Start-Worker {
       Save-Transaction -Transaction $transaction
 
       Initialize-TrayIcon
+      $trayLastLaunchUtc = [DateTime]::UtcNow
       if ($linkageMode -eq $script:LinkageModeToolbox) {
         Write-Log "动态省电已启动（运行模式=工具箱联动）：关闭睿频，EPP $EppValue，CPU初始上限 $initialCpuMax%，软上限$($cap)W，自动调节=$autoAdjust。先等待环境稳定再进入反馈控制。"
       }
@@ -1515,6 +1532,9 @@ function Start-Worker {
   $sampleLogFailureLogged = $false
   $memoryWriteFailureLogged = $false
   $lastGpuSignature = Get-GpuStateSignature
+  $lastTrayHealthCheckUtc = [DateTime]::MinValue
+  $lastTrayRestartUtc = [DateTime]::MinValue
+  if ($null -eq $trayLastLaunchUtc) { $trayLastLaunchUtc = [DateTime]::UtcNow }
 
   try {
     while ($true) {
@@ -1527,6 +1547,33 @@ function Start-Worker {
           try { Write-Log "后台worker响应停止请求时恢复失败：$($_.Exception.Message)" } catch { }
         }
         break
+      }
+
+      # 托盘宿主失联看门狗：心跳过期、进程消失或 ready 文件损坏时清理残留并重建。
+      $trayCheckNow = [DateTime]::UtcNow
+      if (($trayCheckNow - $lastTrayHealthCheckUtc).TotalSeconds -ge $TrayHealthCheckIntervalSeconds) {
+        $lastTrayHealthCheckUtc = $trayCheckNow
+        try {
+          if (-not (Test-TrayHostHealthy -ReadyPath $TrayHostReadyPath -NowUtc $trayCheckNow)) {
+            if (($trayCheckNow - $trayLastLaunchUtc).TotalSeconds -ge $TrayLaunchGraceSeconds -and
+                ($trayCheckNow - $lastTrayRestartUtc).TotalSeconds -ge $TrayRestartCooldownSeconds) {
+              $staleStopped = $false
+              try { $staleStopped = Stop-StalePowerSavingTrayHost -ReadyPath $TrayHostReadyPath -ScriptPath $TrayHostScriptPath } catch { }
+              if ($staleStopped) {
+                Write-Log '检测到托盘宿主失联，已结束残留托盘进程并重新启动托盘。'
+              }
+              else {
+                Write-Log '检测到托盘宿主失联，正在重新启动托盘。'
+              }
+              Initialize-TrayIcon
+              $trayLastLaunchUtc = [DateTime]::UtcNow
+              $lastTrayRestartUtc = [DateTime]::UtcNow
+            }
+          }
+        }
+        catch {
+          try { Write-Log "托盘健康检查或重建失败：$($_.Exception.Message)" } catch { }
+        }
       }
 
       $linkage = Get-CurrentLinkageSettings

@@ -59,11 +59,17 @@ try {
   $script:observedWaitingFields = $null
   $script:runMode = 'Toolbox'
   $script:manualStopWritten = $false
+  $script:trayHealthy = $true
+  $script:trayInitCalls = 0
+  $script:trayUnhealthyInjected = $false
 
   function Test-IsAdministrator { return $true }
   function Enter-NamedMutex { param([string]$Name, [int]$TimeoutSeconds) return [pscustomobject]@{ Abandoned = $false; Name = $Name } }
   function Exit-NamedMutex { param($Handle) }
-  function Initialize-TrayIcon { }
+  function Initialize-TrayIcon { $script:trayInitCalls++ }
+  function Test-TrayHostHealthy { param([string]$ReadyPath, [double]$HeartbeatTimeoutSeconds = 15, [datetime]$NowUtc = [DateTime]::UtcNow) return $script:trayHealthy }
+  function Stop-StalePowerSavingTrayHost { param([string]$ReadyPath, [string]$ScriptPath, [double]$MinimumAgeSeconds = 2.0) return $false }
+  function Clear-SystemToastNotification { param([string]$LogPath = '') return $true }
   function Clear-NotificationQueue { param([string]$QueueDir) }
   function Send-NotificationRequest {
     param([string]$Title, [string]$Message, [string]$QueueDir, [switch]$Silent, [int]$DurationSeconds = 0)
@@ -150,6 +156,18 @@ try {
       }
       catch { }
     }
+    if ($script:runMode -eq 'Watchdog') {
+      if ($script:applyCpuCalls -ge 1 -and -not $script:trayUnhealthyInjected) {
+        $script:trayHealthy = $false
+        $script:trayUnhealthyInjected = $true
+      }
+      if ($script:trayInitCalls -ge 2 -and -not $script:manualStopWritten) {
+        Write-AtomicTextFile -Path $StopPath -Content 'stop'
+        $script:manualStopWritten = $true
+        $script:events.Add('stop-written')
+      }
+      return
+    }
     if ($script:runMode -eq 'Manual') {
       if (-not $script:manualStopWritten -and $script:applyCpuCalls -ge 1) {
         Write-AtomicTextFile -Path $StopPath -Content 'stop'
@@ -225,6 +243,30 @@ try {
   Assert-True ($script:phaseLog -contains 'Manual') '纯手动模式状态保持 Manual 阶段'
   Assert-True ($script:mockActive -eq $script:originalGuid) '纯手动模式停止后恢复原电源方案'
   Assert-True (-not (Test-Path -LiteralPath $StatePath) -and -not (Test-Path -LiteralPath $TransactionPath)) '纯手动模式停止后清理状态与事务'
+
+  # 场景3：托盘宿主失联超过启动宽限后，worker 看门狗应清理重建并记录日志。
+  $script:runMode = 'Watchdog'
+  $script:manualStopWritten = $false
+  $script:applyCpuCalls = 0
+  $script:limitCalls = 0
+  $script:events.Clear()
+  $script:phaseLog.Clear()
+  $script:lastPhase = ''
+  $script:trayHealthy = $true
+  $script:trayInitCalls = 0
+  $script:trayUnhealthyInjected = $false
+  $script:mockSchemes[$script:saverGuid] = $PlanName
+  $script:mockActive = $script:mockExternalWaitScheme
+  $null = Save-LinkageSettingsFile -Path $LinkageSettingsPath -Mode 'Manual'
+  $logBefore = ''
+  if (Test-Path -LiteralPath $LogPath) { $logBefore = [System.IO.File]::ReadAllText($LogPath, [System.Text.Encoding]::UTF8) }
+  $null = Start-Worker
+  $logAfter = ''
+  if (Test-Path -LiteralPath $LogPath) { $logAfter = [System.IO.File]::ReadAllText($LogPath, [System.Text.Encoding]::UTF8) }
+  $logDelta = if ($logAfter.Length -ge $logBefore.Length) { $logAfter.Substring($logBefore.Length) } else { $logAfter }
+  Assert-True ($script:trayInitCalls -ge 2) ("托盘失联后 worker 应重新初始化托盘（实际 $($script:trayInitCalls) 次）")
+  Assert-True ($logDelta.Contains('检测到托盘宿主失联，正在重新启动托盘。')) '托盘失联重建应写入日志'
+  Assert-True (-not (Test-Path -LiteralPath $StatePath) -and -not (Test-Path -LiteralPath $TransactionPath)) '看门狗场景停止后清理状态与事务'
 
   Write-Output ('完成，共 ' + $script:testFailures.Count + ' 项失败。')
 }

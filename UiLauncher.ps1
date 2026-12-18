@@ -120,3 +120,227 @@ function Start-UserUiProcess {
 
   throw ('无法以普通权限启动界面，已拒绝从提权进程直接启动界面。尝试结果：' + ($errors -join '；'))
 }
+
+# 托盘宿主就绪/心跳记录与健康检查（供界面入口与后台 worker 共用）。
+# ui-host.ready 使用 JSON：Version、Pid、StartTimeUtc、HeartbeatUtc。
+# 旧版仅含 PID 的 ready 文件按 Legacy 读取，健康检查判为不健康以触发替换。
+
+function ConvertTo-TrayHostUtcDateTime {
+  param([object]$Value)
+  if ($null -eq $Value) { return $null }
+  try {
+    if ($Value -is [DateTime]) { return ([DateTime]$Value).ToUniversalTime() }
+    $text = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    $parsed = [DateTime]::MinValue
+    if ([DateTime]::TryParse($text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+      return $parsed.ToUniversalTime()
+    }
+  }
+  catch { }
+  return $null
+}
+
+function Write-TrayHostReadyRecord {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [int]$ProcessId = $PID,
+    [DateTime]$HeartbeatUtc = [DateTime]::UtcNow,
+    [object]$ProcessStartUtc = $null
+  )
+  $startUtc = ConvertTo-TrayHostUtcDateTime -Value $ProcessStartUtc
+  if ($null -eq $startUtc) {
+    try {
+      $process = Get-Process -Id $ProcessId -ErrorAction Stop
+      $startUtc = $process.StartTime.ToUniversalTime()
+    }
+    catch { return $false }
+  }
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+  $payload = [ordered]@{
+    Version = 2
+    Pid = [int]$ProcessId
+    StartTimeUtc = $startUtc.ToString('o')
+    HeartbeatUtc = $HeartbeatUtc.ToUniversalTime().ToString('o')
+  } | ConvertTo-Json -Compress
+  Write-AtomicTextFile -Path $Path -Content $payload
+  return $true
+}
+
+function Read-TrayHostReadyRecord {
+  param([string]$Path)
+  try {
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not [System.IO.File]::Exists($Path)) { return $null }
+    $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    if ($null -eq $raw) { return $null }
+    $text = $raw.Trim().TrimStart([char]0xFEFF)
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    if ($text -match '^\d+$') {
+      $legacyPid = 0
+      if (-not [int]::TryParse($text, [ref]$legacyPid) -or $legacyPid -le 0) { return $null }
+      return [pscustomobject]@{
+        Version = 1
+        Legacy = $true
+        Pid = $legacyPid
+        StartTimeUtc = $null
+        HeartbeatUtc = $null
+      }
+    }
+    $obj = $text | ConvertFrom-Json -ErrorAction Stop
+    if ($null -eq $obj -or $null -eq $obj.PSObject.Properties['Pid']) { return $null }
+    $parsedPid = 0
+    if (-not [int]::TryParse([string]$obj.Pid, [ref]$parsedPid) -or $parsedPid -le 0) { return $null }
+    $startValue = $null
+    if ($null -ne $obj.PSObject.Properties['StartTimeUtc']) { $startValue = $obj.StartTimeUtc }
+    $heartbeatValue = $null
+    if ($null -ne $obj.PSObject.Properties['HeartbeatUtc']) { $heartbeatValue = $obj.HeartbeatUtc }
+    $startUtc = ConvertTo-TrayHostUtcDateTime -Value $startValue
+    $heartbeatUtc = ConvertTo-TrayHostUtcDateTime -Value $heartbeatValue
+    if ($null -eq $startUtc -or $null -eq $heartbeatUtc) { return $null }
+    return [pscustomobject]@{
+      Version = 2
+      Legacy = $false
+      Pid = $parsedPid
+      StartTimeUtc = $startUtc
+      HeartbeatUtc = $heartbeatUtc
+    }
+  }
+  catch { return $null }
+}
+
+function Test-TrayHostProcessIdentity {
+  param(
+    [int]$ProcessId,
+    [object]$StartTimeUtc = $null,
+    [double]$StartToleranceSeconds = 2.0
+  )
+  if ($ProcessId -le 0) { return $false }
+  $expectedStart = ConvertTo-TrayHostUtcDateTime -Value $StartTimeUtc
+  if ($null -eq $expectedStart) { return $false }
+  $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+  if ($null -eq $process) { return $false }
+  if ([string]$process.ProcessName -notin @('powershell', 'pwsh')) { return $false }
+  try {
+    $actualStart = $process.StartTime.ToUniversalTime()
+    return ([math]::Abs(($actualStart - $expectedStart).TotalSeconds) -le $StartToleranceSeconds)
+  }
+  catch { return $false }
+}
+
+function Test-TrayHostHealthy {
+  param(
+    [string]$ReadyPath,
+    [double]$HeartbeatTimeoutSeconds = 15,
+    [DateTime]$NowUtc = [DateTime]::UtcNow
+  )
+  $record = Read-TrayHostReadyRecord -Path $ReadyPath
+  if ($null -eq $record -or [bool]$record.Legacy) { return $false }
+  $nowValue = $NowUtc.ToUniversalTime()
+  $ageSeconds = ($nowValue - [DateTime]$record.HeartbeatUtc).TotalSeconds
+  if ($ageSeconds -lt -5 -or $ageSeconds -gt $HeartbeatTimeoutSeconds) { return $false }
+  return (Test-TrayHostProcessIdentity -ProcessId $record.Pid -StartTimeUtc $record.StartTimeUtc)
+}
+
+function Get-PowerSavingTrayHostProcessInfo {
+  param([int]$ProcessId)
+  try {
+    return Get-CimInstance Win32_Process -Filter ('ProcessId = ' + [int]$ProcessId) -ErrorAction Stop
+  }
+  catch { return $null }
+}
+
+function Test-PowerSavingTrayHostOwnership {
+  param(
+    [int]$ProcessId,
+    [string]$ScriptPath = ''
+  )
+  $info = Get-PowerSavingTrayHostProcessInfo -ProcessId $ProcessId
+  if ($null -eq $info) { return $false }
+  $commandLine = [string]$info.CommandLine
+  if ([string]::IsNullOrWhiteSpace($commandLine)) { return $false }
+  if ($commandLine -notmatch '(?i)(^|\s)-TrayHost(\s|$)') { return $false }
+  if ([string]::IsNullOrWhiteSpace($ScriptPath)) {
+    return ($commandLine -match '(?i)PowerControlUi\.ps1')
+  }
+  $fullScriptPath = ''
+  try { $fullScriptPath = [System.IO.Path]::GetFullPath($ScriptPath) } catch { $fullScriptPath = $ScriptPath }
+  if ($commandLine.IndexOf($fullScriptPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+  # 兼容命令行里使用短路径或仅脚本文件名的情况，但必须同时包含脚本名。
+  $scriptName = [System.IO.Path]::GetFileName($fullScriptPath)
+  return (-not [string]::IsNullOrWhiteSpace($scriptName) -and $commandLine.IndexOf($scriptName, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+}
+
+function Stop-StalePowerSavingTrayHost {
+  param(
+    [string]$ReadyPath,
+    [string]$ScriptPath = '',
+    [double]$MinimumAgeSeconds = 2.0
+  )
+  $stoppedPids = New-Object 'System.Collections.Generic.List[int]'
+  $candidatePids = New-Object 'System.Collections.Generic.List[int]'
+  $record = Read-TrayHostReadyRecord -Path $ReadyPath
+  if ($null -ne $record -and $record.Pid -ne $PID -and -not $candidatePids.Contains([int]$record.Pid)) {
+    $candidatePids.Add([int]$record.Pid)
+  }
+  if (-not [string]::IsNullOrWhiteSpace($ScriptPath)) {
+    try {
+      $fullScriptPath = [System.IO.Path]::GetFullPath($ScriptPath)
+      $scriptName = [System.IO.Path]::GetFileName($fullScriptPath)
+      $allProcesses = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+      foreach ($info in $allProcesses) {
+        if ([int]$info.ProcessId -eq $PID) { continue }
+        if ([string]$info.Name -notin @('powershell.exe', 'pwsh.exe')) { continue }
+        $commandLine = [string]$info.CommandLine
+        if ([string]::IsNullOrWhiteSpace($commandLine)) { continue }
+        if ($commandLine -notmatch '(?i)(^|\s)-TrayHost(\s|$)') { continue }
+        $matchesScript = ($commandLine.IndexOf($fullScriptPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+          ($commandLine.IndexOf($scriptName, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        if ($matchesScript -and -not $candidatePids.Contains([int]$info.ProcessId)) {
+          $candidatePids.Add([int]$info.ProcessId)
+        }
+      }
+    }
+    catch { }
+  }
+
+  foreach ($candidatePid in $candidatePids) {
+    $process = Get-Process -Id $candidatePid -ErrorAction SilentlyContinue
+    if ($null -eq $process) { continue }
+    if ([string]$process.ProcessName -notin @('powershell', 'pwsh')) { continue }
+    if ($null -ne $record -and [int]$record.Pid -eq $candidatePid -and -not [bool]$record.Legacy) {
+      if (-not (Test-TrayHostProcessIdentity -ProcessId $candidatePid -StartTimeUtc $record.StartTimeUtc)) { continue }
+    }
+    else {
+      try {
+        $ageSeconds = ([DateTime]::UtcNow - $process.StartTime.ToUniversalTime()).TotalSeconds
+        if ($ageSeconds -lt $MinimumAgeSeconds) { continue }
+      }
+      catch { continue }
+    }
+    if (-not (Test-PowerSavingTrayHostOwnership -ProcessId $candidatePid -ScriptPath $ScriptPath)) { continue }
+    try {
+      Stop-Process -Id $candidatePid -Force -ErrorAction Stop
+      $deadline = (Get-Date).AddSeconds(2)
+      while ((Get-Date) -lt $deadline) {
+        if ($null -eq (Get-Process -Id $candidatePid -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 80
+      }
+      if ($null -eq (Get-Process -Id $candidatePid -ErrorAction SilentlyContinue)) {
+        $stoppedPids.Add($candidatePid)
+      }
+    }
+    catch { }
+  }
+
+  if ($stoppedPids.Count -gt 0) {
+    try {
+      $latestRecord = Read-TrayHostReadyRecord -Path $ReadyPath
+      if ($null -eq $latestRecord -or $stoppedPids.Contains([int]$latestRecord.Pid)) {
+        Remove-Item -LiteralPath $ReadyPath -Force -ErrorAction SilentlyContinue
+      }
+    }
+    catch { }
+    return $true
+  }
+  return $false
+}

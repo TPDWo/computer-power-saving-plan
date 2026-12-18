@@ -28,9 +28,15 @@ function Get-LogLineCount {
 }
 
 $script:mockToastCalls = 0
+$script:mockClearToastCalls = 0
 $script:mockBalloonCalls = 0
 $script:mockToastShouldFail = $false
 $script:mockBalloonShouldFail = $false
+function Clear-SystemToastNotification {
+  param([string]$LogPath = '')
+  $script:mockClearToastCalls++
+  return $true
+}
 function Show-SystemToastNotification {
   param([string]$Title, [string]$Message, [bool]$Silent = $false)
   $script:mockToastCalls++
@@ -104,16 +110,19 @@ try {
   $circuitLog = Join-Path $tempDir '熔断日志.txt'
   Reset-NotificationCircuit
   $script:mockToastCalls = 0
+  $script:mockClearToastCalls = 0
   $script:mockBalloonCalls = 0
   $script:mockToastShouldFail = $true
   $script:mockBalloonShouldFail = $false
   $first = Show-NotificationNow -Title '测试1' -Message '内容1' -Silent $false -LogPath $circuitLog
   Assert-True ($first -eq $true) 'Toast 失败后非静默通知改用气泡成功'
   Assert-True ($script:mockToastCalls -eq 1 -and $script:mockBalloonCalls -eq 1) '首次失败只尝试一次 Toast 并切换气泡'
+  Assert-True ($script:mockClearToastCalls -eq 1) 'Toast 失败时尝试清除同标识旧通知'
   Assert-True ((Get-LogLineCount -Path $circuitLog) -eq 1) 'Toast 首次失败只记录一次日志'
   $second = Show-NotificationNow -Title '测试2' -Message '内容2' -Silent $false -LogPath $circuitLog
   Assert-True ($second -eq $true) '熔断后非静默通知继续使用气泡'
   Assert-True ($script:mockToastCalls -eq 1 -and $script:mockBalloonCalls -eq 2) '熔断后不再重复尝试 Toast'
+  Assert-True ($script:mockClearToastCalls -eq 1) '熔断后不重复尝试清除旧通知'
   Assert-True ((Get-LogLineCount -Path $circuitLog) -eq 1) '熔断后不重复写失败日志'
   $silentResult = Show-NotificationNow -Title '静默' -Message '静默内容' -Silent $true -LogPath $circuitLog
   Assert-True ($silentResult -eq $false -and $script:mockBalloonCalls -eq 2) '熔断后静默通知不会弹出气泡'
@@ -123,8 +132,10 @@ try {
   $circuitLog2 = Join-Path $tempDir '熔断日志2.txt'
   Reset-NotificationCircuit
   $script:mockToastCalls = 0
+  $script:mockClearToastCalls = 0
   $script:mockBalloonCalls = 0
   $silentFirst = Show-NotificationNow -Title '静默1' -Message '内容' -Silent $true -LogPath $circuitLog2
+  Assert-True ($script:mockClearToastCalls -eq 1) '静默 Toast 失败时也清除旧通知'
   Assert-True ($silentFirst -eq $false -and $script:mockToastCalls -eq 1 -and $script:mockBalloonCalls -eq 0) '静默通知 Toast 失败时不会降级为气泡'
   $afterSilent = Show-NotificationNow -Title '非静默' -Message '内容' -Silent $false -LogPath $circuitLog2
   Assert-True ($afterSilent -eq $true -and $script:mockToastCalls -eq 1 -and $script:mockBalloonCalls -eq 1) '静默失败触发熔断后非静默改用气泡'
