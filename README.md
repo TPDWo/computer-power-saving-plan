@@ -9,18 +9,13 @@ Windows 动态省电与功耗目标调节工具，提供中文 WPF 功耗调节�
 - **固定命令行入口**：安装版提供 `PowerSavingPlan.exe -On` / `PowerSavingPlan.exe -Off`，方便外部工具箱配置。
 - **权限边界**：托盘与调节窗口以普通用户权限运行；后台 worker 按需请求管理员权限，不把界面进程提权。
 - **协议入口**：新协议 `powersavingplan://adjust`，对应 `HKCU\Software\Classes\powersavingplan`。安装版写入协议和系统卸载信息；便携版不写注册表。
-- **托盘菜单**：右键提供“调整功耗”和“关闭程序”。关闭程序时，如果后台省电仍在运行，会先写入停止请求让 worker 恢复原电源方案，再退出托盘。
-
-## 版本记录
-
-- **1.0.1（2026-12-18）**：托盘右键新增“关闭程序”，并统一为与主窗口一致的圆角卡片菜单；修正界面脚本未解析停止请求路径的问题。启动时仍沿用上次保存的功耗设置，从未保存过设置时使用 18W 默认值。
 
 ## 安装版
 
 运行发布目录中的安装程序：
 
 ```text
-PowerSavingPlan-Setup-1.0.1.exe
+PowerSavingPlan-Setup-1.0.0.exe
 ```
 
 默认安装位置：
@@ -42,10 +37,10 @@ C:\Program Files\PowerSavingPlan
 发布目录同时提供解压即用的压缩包：
 
 ```text
-PowerSavingPlan-Portable-1.0.1.zip
+PowerSavingPlan-Portable-1.0.0.zip
 ```
 
-解压后进入 `PowerSavingPlan-1.0.1` 文件夹，直接双击 `PowerSavingPlan.exe` 打开界面，也可以使用同目录的 `PowerSavingPlan.exe -On` / `-Off`。便携版默认不写注册表、不创建快捷方式、不注册协议、不写卸载项，数据仍保存到 `%LocalAppData%\PowerSavingPlan`。
+解压后进入 `PowerSavingPlan-1.0.0` 文件夹，直接双击 `PowerSavingPlan.exe` 打开界面，也可以使用同目录的 `PowerSavingPlan.exe -On` / `-Off`。便携版默认不写注册表、不创建快捷方式、不注册协议、不写卸载项，数据仍保存到 `%LocalAppData%\PowerSavingPlan`。
 
 便携版限制：未注册协议时，系统通知（Toast）上的“调整功耗”按钮无法打开程序。需要该按钮时，可在当前用户下手动运行程序目录中的 `Repair.ps1` 做可选注册；注册后即不再属于零注册表状态，移动便携目录后需要重新运行 `Repair.ps1`。
 
@@ -71,13 +66,13 @@ PowerSavingPlan-Portable-1.0.1.zip
 需要先安装 Inno Setup 6，并确保已安装 .NET Framework 4.x。然后运行：
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\build\BuildPackage.ps1" -Version 1.0.1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\build\BuildPackage.ps1" -Version 1.0.0
 ```
 
 脚本会使用 Windows 自带的 `csc.exe` 编译 `PowerSavingPlan.exe`，按固定白名单暂存运行文件，然后生成：
 
-- `build\dist\portable\PowerSavingPlan-Portable-1.0.1.zip`
-- `build\dist\installer\PowerSavingPlan-Setup-1.0.1.exe`
+- `build\dist\portable\PowerSavingPlan-Portable-1.0.0.zip`
+- `build\dist\installer\PowerSavingPlan-Setup-1.0.0.exe`
 - `build\dist\SHA256SUMS.txt`
 
 两种产物共用同一份白名单文件集合，不会包含测试脚本、历史备份 JSON、日志、优化大纲、工作台交接文档、快捷方式或构建源代码。

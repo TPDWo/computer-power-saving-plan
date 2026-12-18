@@ -23,8 +23,6 @@ $tests = @(
   'TestRecoveryTransaction.ps1',
   'TestPollingOverhead.ps1',
   'TestUiLauncher.ps1',
-  'TestTrayMenu.ps1',
-  'TestWorkerStopRequest.ps1',
   'TestInstallMaintenance.ps1',
   'TestPathSeparationAndMigration.ps1',
   'TestFullReviewRegression.ps1',

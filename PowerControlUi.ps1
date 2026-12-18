@@ -14,9 +14,7 @@ param(
   [Parameter(DontShow = $true)]
   [switch]$UiLaunchRequested,
   [Parameter(DontShow = $true)]
-  [switch]$StatusProbe,
-  [Parameter(DontShow = $true)]
-  [switch]$TrayMenuProbe
+  [switch]$StatusProbe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'LinkageMode.ps1')
 . (Join-Path $PSScriptRoot 'UiLauncher.ps1')
 
-if (-not $ValidateOnly -and -not $AnimationSelfTest -and -not $UiLaunchRequested -and -not $StatusProbe -and -not $TrayMenuProbe -and (Test-ProcessElevated)) {
+if (-not $ValidateOnly -and -not $AnimationSelfTest -and -not $UiLaunchRequested -and -not $StatusProbe -and (Test-ProcessElevated)) {
   $deElevatedLauncher = if ($TrayHost) { Join-Path $PSScriptRoot 'StartPowerTray.vbs' } else { Join-Path $PSScriptRoot 'OpenPowerControl.vbs' }
   if (-not (Test-Path -LiteralPath $deElevatedLauncher)) {
     throw "找不到界面启动器：$deElevatedLauncher"
@@ -40,7 +38,7 @@ if (-not $ValidateOnly -and -not $AnimationSelfTest -and -not $UiLaunchRequested
 }
 
 $probeDataRoot = ''
-if ($StatusProbe -or $TrayMenuProbe) {
+if ($StatusProbe) {
   # 探针只读：允许测试用环境变量隔离数据目录，即使当前进程是管理员。
   $probeDataRoot = [System.Environment]::GetEnvironmentVariable('POWER_SAVING_PLAN_DATA_ROOT', 'Process')
   if ([string]::IsNullOrWhiteSpace($probeDataRoot)) { $probeDataRoot = '' }
@@ -52,7 +50,6 @@ $LogoPath = $AppPaths.LogoPath
 $StatePath = $AppPaths.StatePath
 $SignalPath = $AppPaths.SignalPath
 $ReadyPath = $AppPaths.ReadyPath
-$StopPath = $AppPaths.StopPath
 $TrayIconPath = $AppPaths.TrayIconPath
 $LogPath = $AppPaths.LogPath
 $TrayMutexName = 'Local\PowerSavingPlan.TrayHost'
@@ -1748,144 +1745,6 @@ if ($TrayHost) {
   Add-Type -AssemblyName System.Windows.Forms
   Add-Type -AssemblyName System.Drawing
 
-  # 托盘右键菜单采用与主窗口一致的卡片式外观：圆角、细边框、悬停高亮和左侧强调条。
-  $trayMenuStyleCode = @'
-using System;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Windows.Forms;
-
-public class PspTrayColorTable : ProfessionalColorTable
-{
-    private Color bg;
-    private Color border;
-    private Color hover;
-    public PspTrayColorTable(Color background, Color borderColor, Color hoverColor)
-    {
-        bg = background;
-        border = borderColor;
-        hover = hoverColor;
-    }
-    public override Color ToolStripDropDownBackground { get { return bg; } }
-    public override Color MenuBorder { get { return border; } }
-    public override Color MenuItemBorder { get { return hover; } }
-    public override Color MenuItemSelected { get { return hover; } }
-    public override Color MenuItemSelectedGradientBegin { get { return hover; } }
-    public override Color MenuItemSelectedGradientEnd { get { return hover; } }
-    public override Color ImageMarginGradientBegin { get { return bg; } }
-    public override Color ImageMarginGradientMiddle { get { return bg; } }
-    public override Color ImageMarginGradientEnd { get { return bg; } }
-    public override Color SeparatorDark { get { return border; } }
-    public override Color SeparatorLight { get { return bg; } }
-    public override Color ToolStripBorder { get { return border; } }
-}
-
-public class PspTrayRenderer : ToolStripProfessionalRenderer
-{
-    private Color bg;
-    private Color border;
-    private Color text;
-    private Color hover;
-    private Color accent;
-
-    public PspTrayRenderer(PspTrayColorTable table, Color background, Color borderColor, Color textColor, Color hoverColor, Color accentColor)
-        : base(table)
-    {
-        bg = background;
-        border = borderColor;
-        text = textColor;
-        hover = hoverColor;
-        accent = accentColor;
-        RoundedEdges = false;
-    }
-
-    private static GraphicsPath RoundRect(Rectangle bounds, int radius)
-    {
-        int d = radius * 2;
-        GraphicsPath path = new GraphicsPath();
-        if (radius <= 0)
-        {
-            path.AddRectangle(bounds);
-            return path;
-        }
-        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
-        path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
-        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
-        path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
-    }
-
-    protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
-    {
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        Rectangle bounds = new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
-        using (GraphicsPath path = RoundRect(bounds, 10))
-        using (SolidBrush brush = new SolidBrush(bg))
-        {
-            e.Graphics.FillPath(brush, path);
-        }
-    }
-
-    protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
-    {
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        Rectangle bounds = new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
-        using (GraphicsPath path = RoundRect(bounds, 10))
-        using (Pen pen = new Pen(border, 1f))
-        {
-            e.Graphics.DrawPath(pen, path);
-        }
-    }
-
-    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
-    {
-        ToolStripMenuItem item = e.Item as ToolStripMenuItem;
-        if (item == null || !item.Selected || !item.Enabled)
-        {
-            return;
-        }
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        Rectangle row = new Rectangle(5, 2, e.Item.Width - 10, e.Item.Height - 4);
-        using (GraphicsPath path = RoundRect(row, 6))
-        using (SolidBrush brush = new SolidBrush(hover))
-        {
-            e.Graphics.FillPath(brush, path);
-        }
-        Rectangle bar = new Rectangle(row.X + 1, row.Y + 6, 3, row.Height - 12);
-        using (GraphicsPath barPath = RoundRect(bar, 1))
-        using (SolidBrush barBrush = new SolidBrush(accent))
-        {
-            e.Graphics.FillPath(barBrush, barPath);
-        }
-    }
-
-    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
-    {
-        e.TextColor = e.Item.Enabled ? text : Color.FromArgb(130, text);
-        base.OnRenderItemText(e);
-    }
-
-    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
-    {
-        int y = e.Item.Height / 2;
-        using (Pen pen = new Pen(border, 1f))
-        {
-            e.Graphics.DrawLine(pen, 12, y, e.Item.Width - 12, y);
-        }
-    }
-}
-'@
-  Add-Type -TypeDefinition $trayMenuStyleCode -ReferencedAssemblies System.Windows.Forms, System.Drawing
-
-  $trayMenuBackground = [System.Drawing.ColorTranslator]::FromHtml($cardBrush)
-  $trayMenuBorder = [System.Drawing.ColorTranslator]::FromHtml($borderBrush)
-  $trayMenuText = [System.Drawing.ColorTranslator]::FromHtml($textBrush)
-  $trayMenuAccent = [System.Drawing.ColorTranslator]::FromHtml($accentBrush)
-  $trayMenuHover = [System.Drawing.Color]::FromArgb(26, $trayMenuAccent)
-  $trayMenuColorTable = New-Object PspTrayColorTable($trayMenuBackground, $trayMenuBorder, $trayMenuHover)
-  $script:TrayMenuRenderer = New-Object PspTrayRenderer($trayMenuColorTable, $trayMenuBackground, $trayMenuBorder, $trayMenuText, $trayMenuHover, $trayMenuAccent)
-
   function Show-PreloadedMenu {
     if ($script:isClosing) { return }
     if (-not $window.IsVisible) {
@@ -1911,88 +1770,12 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
     $script:HostTray.Icon = [System.Drawing.SystemIcons]::Information
   }
   $script:HostTray.Text = 'PowerSavingPlan｜点击调整功耗'
-  $script:HostTrayMenu = New-Object System.Windows.Forms.ContextMenuStrip
-  $script:HostTrayMenu.Renderer = $script:TrayMenuRenderer
-  $script:HostTrayMenu.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
-  $script:HostTrayMenu.ShowImageMargin = $false
-  $script:HostTrayMenu.ShowCheckMargin = $false
-  $script:HostTrayMenu.DropShadowEnabled = $true
-  $script:HostTrayMenu.Padding = New-Object System.Windows.Forms.Padding(6, 5, 6, 5)
-  $script:HostTrayMenu.BackColor = $trayMenuBackground
-  $script:HostTrayMenu.ForeColor = $trayMenuText
-  $script:HostTrayMenu.MinimumSize = New-Object System.Drawing.Size(198, 0)
-
-  function Set-TrayMenuRegion {
-    param([System.Windows.Forms.ContextMenuStrip]$Menu)
-    if ($null -eq $Menu -or $Menu.Width -le 0 -or $Menu.Height -le 0) { return }
-    $radius = 10
-    $diameter = $radius * 2
-    $width = $Menu.Width - 1
-    $height = $Menu.Height - 1
-    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
-    try {
-      $path.AddArc(0, 0, $diameter, $diameter, 180, 90)
-      $path.AddArc($width - $diameter, 0, $diameter, $diameter, 270, 90)
-      $path.AddArc($width - $diameter, $height - $diameter, $diameter, $diameter, 0, 90)
-      $path.AddArc(0, $height - $diameter, $diameter, $diameter, 90, 90)
-      $path.CloseFigure()
-      $oldRegion = $Menu.Region
-      $Menu.Region = New-Object System.Drawing.Region($path)
-      if ($null -ne $oldRegion) { $oldRegion.Dispose() }
-    }
-    finally { $path.Dispose() }
-  }
-
-  $script:HostTrayMenu.Add_HandleCreated({ Set-TrayMenuRegion -Menu $script:HostTrayMenu })
-  $script:HostTrayMenu.Add_SizeChanged({ Set-TrayMenuRegion -Menu $script:HostTrayMenu })
-
-  $trayHeader = New-Object System.Windows.Forms.ToolStripLabel
-  $trayHeader.Text = 'PowerSavingPlan'
-  $trayHeader.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10.5, [System.Drawing.FontStyle]::Bold)
-  $trayHeader.ForeColor = $trayMenuText
-  $trayHeader.Margin = New-Object System.Windows.Forms.Padding(6, 2, 6, 0)
-  $trayHeader.Padding = New-Object System.Windows.Forms.Padding(4, 4, 4, 4)
-  [void]$script:HostTrayMenu.Items.Add($trayHeader)
-  [void]$script:HostTrayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-
-  $hostMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem
-  $hostMenuItem.Text = '调整功耗'
-  $hostMenuItem.Padding = New-Object System.Windows.Forms.Padding(10, 7, 10, 7)
+  $script:HostTray.ContextMenuStrip = New-Object System.Windows.Forms.ContextMenuStrip
+  $hostMenuItem = $script:HostTray.ContextMenuStrip.Items.Add('调整功耗')
   $hostMenuItem.Add_Click({ Show-PreloadedMenu })
-  [void]$script:HostTrayMenu.Items.Add($hostMenuItem)
-  [void]$script:HostTrayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-
-  $hostExitMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem
-  $hostExitMenuItem.Text = '关闭程序'
-  $hostExitMenuItem.Padding = New-Object System.Windows.Forms.Padding(10, 7, 10, 7)
-  $hostExitMenuItem.Add_Click({
-    if ($script:isClosing) { return }
-    # 若后台省电仍在运行，先写停止请求让 worker 恢复原电源方案，再退出托盘与窗口。
-    try { [void](Request-PowerSavingWorkerStop -StatePath $StatePath -StopPath $StopPath) } catch { }
-    $script:isClosing = $true
-    try { [void](Complete-NotificationQueue -TrayIcon $script:HostTray -QueueDir $NotificationQueueDir -LogPath $LogPath) } catch { }
-    $script:HostTray.Visible = $false
-    Remove-Item -LiteralPath $ReadyPath, $SignalPath -Force -ErrorAction SilentlyContinue
-    $window.Close()
-    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
-  })
-  [void]$script:HostTrayMenu.Items.Add($hostExitMenuItem)
   $script:HostTray.Add_MouseClick({
     if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Show-PreloadedMenu }
   })
-  $script:HostTray.ContextMenuStrip = $script:HostTrayMenu
-  if ($TrayMenuProbe) {
-    # 隐藏探针：只构造菜单并输出结构，不显示托盘图标，供自动化测试校验。
-    $probeItems = @($script:HostTrayMenu.Items | ForEach-Object { [string]$_.Text })
-    $probeExitCount = @($script:HostTrayMenu.Items | Where-Object { $_.Text -eq '关闭程序' }).Count
-    Write-Output ('TRAY_MENU_ITEMS=' + ($probeItems -join '|'))
-    Write-Output ('TRAY_MENU_MIN_WIDTH=' + $script:HostTrayMenu.MinimumSize.Width)
-    Write-Output ('TRAY_MENU_RENDERER=' + $script:TrayMenuRenderer.GetType().Name)
-    Write-Output ('TRAY_MENU_EXIT_COUNT=' + $probeExitCount)
-    $script:HostTrayMenu.Dispose()
-    $script:HostTray.Dispose()
-    exit 0
-  }
   $script:HostTray.Visible = $true
   try {
     Ensure-PowerSavingPlanParentDirectory -FilePath $ReadyPath
