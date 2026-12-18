@@ -17,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '功耗配置校验.ps1')
 . (Join-Path $PSScriptRoot '进程互斥锁.ps1')
 . (Join-Path $PSScriptRoot '文件原子写入.ps1')
+. (Join-Path $PSScriptRoot '通知功能.ps1')
 
 $SettingsPath = Join-Path $PSScriptRoot '功耗设置.json'
 $LogoPath = Join-Path $PSScriptRoot '功耗图标.png'
@@ -947,10 +948,29 @@ if ($TrayHost) {
   }
   catch { }
 
+  $script:StateMissingSince = $null
+  $script:NotificationDrainSeconds = 3
   $script:HostTimer = New-Object System.Windows.Threading.DispatcherTimer
   $script:HostTimer.Interval = [TimeSpan]::FromMilliseconds(250)
   $script:HostTimer.Add_Tick({
-    if (-not (Test-Path -LiteralPath $StatePath)) {
+    $stateExists = Test-Path -LiteralPath $StatePath
+    if ($stateExists) {
+      $script:StateMissingSince = $null
+      if (Test-Path -LiteralPath $SignalPath) {
+        Remove-Item -LiteralPath $SignalPath -Force -ErrorAction SilentlyContinue
+        Show-PreloadedMenu
+      }
+    }
+    elseif ($null -eq $script:StateMissingSince) {
+      $script:StateMissingSince = Get-Date
+    }
+
+    try {
+      [void](Invoke-NotificationQueue -TrayIcon $script:HostTray -QueueDir $NotificationQueueDir)
+    }
+    catch { }
+
+    if (-not $stateExists -and $null -ne $script:StateMissingSince -and ((Get-Date) - $script:StateMissingSince).TotalSeconds -ge $script:NotificationDrainSeconds) {
       $script:HostTimer.Stop()
       $script:isClosing = $true
       $script:HostTray.Visible = $false
@@ -958,10 +978,6 @@ if ($TrayHost) {
       $window.Close()
       [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
       return
-    }
-    if (Test-Path -LiteralPath $SignalPath) {
-      Remove-Item -LiteralPath $SignalPath -Force -ErrorAction SilentlyContinue
-      Show-PreloadedMenu
     }
   })
   $script:HostTimer.Start()
