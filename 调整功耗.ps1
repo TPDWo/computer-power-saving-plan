@@ -422,12 +422,18 @@ function Get-UiRuntimeSnapshot {
   $stateObject = $null
   $readOk = $false
   if ($exists) {
-    try {
-      $stateObject = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-      if ($null -ne $stateObject) { $readOk = $true }
+    # 后台状态由 worker 原子替换，读取遇到瞬时占用时短暂重试，避免界面闪烁为“未运行”。
+    for ($attempt = 0; $attempt -lt 4 -and -not $readOk; $attempt++) {
+      try {
+        if (-not (Test-Path -LiteralPath $StatePath)) { $exists = $false; break }
+        $stateObject = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -ne $stateObject) { $readOk = $true }
+      }
+      catch { }
+      if (-not $readOk -and $attempt -lt 3) { Start-Sleep -Milliseconds 30 }
     }
-    catch { }
   }
+  if (-not $exists -and -not $readOk) { $exists = Test-Path -LiteralPath $StatePath }
   $workerAlive = $false
   if ($readOk) {
     $workerAlive = Test-PowerSettingsWorkerAlive -State $stateObject
@@ -442,6 +448,10 @@ function Get-UiRuntimeSnapshot {
 
 function Update-ConfigStatusDisplay {
   $snapshot = Get-UiRuntimeSnapshot
+  if ($snapshot.Exists -and -not $snapshot.ReadOk) {
+    # 状态文件存在但暂时无法解析时保留上一次显示和保存等待状态，下一轮再刷新。
+    return
+  }
   if ($snapshot.ReadOk) {
     try {
       $runtimeText.Text = '当前目标 {0:0.#} W · CPU 上限 {1}%' -f [double]$snapshot.State.TargetWatts, [int]$snapshot.State.CurrentMax
@@ -464,7 +474,7 @@ function Update-ConfigStatusDisplay {
     $waitSeconds = $script:PendingSaveTimeoutSeconds
   }
 
-  $statusResult = Get-PowerSettingsReceiptStatus -Settings $script:CurrentConfigResult -State $snapshot.State -StateExists $snapshot.ReadOk -WorkerAlive $snapshot.WorkerAlive -WaitSeconds $waitSeconds -TimeoutSeconds $script:PendingSaveTimeoutSeconds
+  $statusResult = Get-PowerSettingsReceiptStatus -Settings $script:CurrentConfigResult -State $snapshot.State -StateExists $snapshot.Exists -WorkerAlive $snapshot.WorkerAlive -WaitSeconds $waitSeconds -TimeoutSeconds $script:PendingSaveTimeoutSeconds
   $statusText = [string]$statusResult.Text
   if ($script:PendingSaveActive -and $statusResult.Status -eq 'Idle' -and $snapshot.Exists -and -not $snapshot.WorkerAlive) {
     $statusText = '省电已停止，设置将在下次开启时生效'
