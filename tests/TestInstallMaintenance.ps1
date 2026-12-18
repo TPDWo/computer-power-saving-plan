@@ -72,8 +72,8 @@ function Assert-ShortcutSpec {
 }
 
 $tempRoot = Join-Path $env:TEMP ('PowerSavingPlanInstallTest_' + [guid]::NewGuid().ToString('N'))
-$rootOne = Join-Path $tempRoot '原路径 副本一'
-$rootTwo = Join-Path $tempRoot '新路径 副本二'
+$rootOne = Join-Path $tempRoot 'Original Copy One'
+$rootTwo = Join-Path $tempRoot 'New Copy Two'
 $dataOne = Join-Path $tempRoot 'DataOne'
 $dataTwo = Join-Path $tempRoot 'DataTwo'
 $startMenuDir = Join-Path $tempRoot 'StartMenu'
