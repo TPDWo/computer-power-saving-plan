@@ -13,7 +13,7 @@
 
 ## 安装版
 
-运行 `PowerSavingPlan-Setup-1.0.0.exe`。安装程序会：
+运行 `PowerSavingPlan-Setup-1.0.1.exe`。安装程序会：
 
 1. 在复制文件前检查 `%LocalAppData%\PowerSavingPlan\state.json` 和 `power-plan-transaction.json`；存在时阻止安装并提示先执行 `PowerSavingPlan.exe -Off`。
 2. 清理 `{app}` 程序目录中的旧程序文件（不触碰用户数据目录），把白名单文件安装到 `C:\Program Files\PowerSavingPlan`。
@@ -62,7 +62,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\Repair.ps1" -DesktopS
 
 ## 便携版
 
-`PowerSavingPlan-Portable-1.0.0.zip` 解压到任意目录后直接使用，不写注册表、不创建快捷方式、不注册协议、不写卸载项。数据仍写入 `%LocalAppData%\PowerSavingPlan`。
+`PowerSavingPlan-Portable-1.0.1.zip` 解压到任意目录后直接使用，不写注册表、不创建快捷方式、不注册协议、不写卸载项。数据仍写入 `%LocalAppData%\PowerSavingPlan`。
 
 已知限制：
 

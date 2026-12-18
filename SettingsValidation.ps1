@@ -376,6 +376,28 @@ function Test-PowerSettingsWorkerAlive {
   return ($ageSeconds -ge -5 -and $ageSeconds -le $HeartbeatTimeoutSeconds)
 }
 
+function Request-PowerSavingWorkerStop {
+  # 只对确认存活的后台 worker 写停止请求，避免残留请求让下次启动立即退出。
+  param(
+    [string]$StatePath,
+    [string]$StopPath,
+    [DateTime]$NowUtc = [DateTime]::UtcNow
+  )
+  if ([string]::IsNullOrWhiteSpace($StatePath) -or [string]::IsNullOrWhiteSpace($StopPath)) { return $false }
+  if (-not [System.IO.File]::Exists($StatePath)) { return $false }
+  $state = $null
+  try {
+    $state = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+  }
+  catch {
+    return $false
+  }
+  if ($null -eq $state) { return $false }
+  if (-not (Test-PowerSettingsWorkerAlive -State $state -NowUtc $NowUtc)) { return $false }
+  Write-AtomicTextFile -Path $StopPath -Content 'stop'
+  return $true
+}
+
 function Format-PowerSettingsApplyErrorReason {
   param([string]$Reason)
   $text = if ([string]::IsNullOrWhiteSpace($Reason)) { '配置无效' } else { $Reason.Trim() }
