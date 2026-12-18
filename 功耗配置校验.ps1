@@ -105,3 +105,324 @@ function ConvertTo-ValidWatts {
   if ($null -ne $Value) { $Value.Value = $normalized }
   return $true
 }
+
+$script:PowerSettingsCurrentSchemaVersion = 2
+
+function Get-PowerSettingsPropertyValue {
+  param([AllowNull()][object]$Object, [string]$Name)
+  if ($null -eq $Object -or [string]::IsNullOrWhiteSpace($Name)) { return $null }
+  $property = $Object.PSObject.Properties[$Name]
+  if ($null -eq $property) { return $null }
+  return $property.Value
+}
+
+function ConvertTo-PowerSettingsInteger {
+  param([AllowNull()][object]$Value, [ref]$Parsed)
+  if ($null -ne $Parsed) { $Parsed.Value = 0 }
+  if ($null -eq $Value -or $Value -is [bool]) { return $false }
+  try {
+    $numeric = [double]$Value
+    if ([double]::IsNaN($numeric) -or [double]::IsInfinity($numeric)) { return $false }
+    if ($numeric -lt 0 -or $numeric -gt 2147483647) { return $false }
+    if ([math]::Abs($numeric - [math]::Floor($numeric)) -gt 1e-9) { return $false }
+    if ($null -ne $Parsed) { $Parsed.Value = [int]$numeric }
+    return $true
+  }
+  catch {
+    return $false
+  }
+}
+
+function Read-PowerSettingsFile {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  $result = [pscustomobject]@{
+    Success = $false
+    FileExists = $false
+    SchemaVersion = 1
+    Revision = 0
+    MaximumTargetWatts = 0.0
+    AutoAdjust = $true
+    IsCustom = $false
+    UpdatedAt = ''
+    ErrorMessage = ''
+  }
+  if ([string]::IsNullOrWhiteSpace($Path)) {
+    $result.ErrorMessage = '配置文件路径为空。'
+    return $result
+  }
+  try {
+    if (-not (Test-Path -LiteralPath $Path)) {
+      $result.ErrorMessage = '功耗设置文件不存在。'
+      return $result
+    }
+    $result.FileExists = $true
+    $saved = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -eq $saved) { throw '配置文件内容为空。' }
+
+    $revisionValue = 0
+    $hasRevision = $false
+    $revisionRaw = Get-PowerSettingsPropertyValue -Object $saved -Name 'Revision'
+    if ($null -ne $revisionRaw) {
+      $parsedRevision = 0
+      if (-not (ConvertTo-PowerSettingsInteger -Value $revisionRaw -Parsed ([ref]$parsedRevision))) {
+        throw '修订号字段无效。'
+      }
+      $revisionValue = [int]$parsedRevision
+      $hasRevision = $true
+    }
+    $result.Revision = $revisionValue
+
+    $schema = 1
+    $schemaRaw = Get-PowerSettingsPropertyValue -Object $saved -Name 'SchemaVersion'
+    if ($null -ne $schemaRaw) {
+      $parsedSchema = 0
+      if (-not (ConvertTo-PowerSettingsInteger -Value $schemaRaw -Parsed ([ref]$parsedSchema)) -or $parsedSchema -lt 1) {
+        throw '配置架构版本无效。'
+      }
+      if ($parsedSchema -gt $script:PowerSettingsCurrentSchemaVersion) {
+        throw ('配置架构版本过新（{0}），当前程序最高支持 {1}。' -f $parsedSchema, $script:PowerSettingsCurrentSchemaVersion)
+      }
+      $schema = [int]$parsedSchema
+    }
+    $result.SchemaVersion = $schema
+    if ($schema -ge 2 -and -not $hasRevision) {
+      throw '新架构配置缺少修订号字段。'
+    }
+    if ($schema -ge 2 -and $revisionValue -lt 1) {
+      throw '新架构配置的修订号必须为正整数。'
+    }
+
+    $rawWatts = Get-PowerSettingsPropertyValue -Object $saved -Name 'MaximumTargetWatts'
+    if ($null -eq $rawWatts) { throw '缺少瓦数字段。' }
+    $parsedWatts = 0.0
+    $reason = ''
+    $wattsValid = $false
+    if ($rawWatts -is [string]) {
+      $wattsValid = ConvertTo-ValidWatts -Text $rawWatts -Value ([ref]$parsedWatts) -Reason ([ref]$reason)
+    }
+    else {
+      try {
+        $parsedWatts = [double]$rawWatts
+        $wattsValid = Test-ValidWattsValue -Value $parsedWatts -Reason ([ref]$reason)
+      }
+      catch {
+        $wattsValid = $false
+        $reason = Get-WattsFormatHint
+      }
+    }
+    if (-not $wattsValid) { throw ('瓦数无效：' + $reason) }
+    $normalizedWatts = [math]::Round($parsedWatts, $script:WattsMaxDecimals, [System.MidpointRounding]::AwayFromZero)
+
+    $auto = $true
+    $autoRaw = Get-PowerSettingsPropertyValue -Object $saved -Name 'AutoAdjust'
+    if ($null -ne $autoRaw) {
+      if ($autoRaw -is [bool]) {
+        $auto = [bool]$autoRaw
+      }
+      elseif ($autoRaw -is [string] -and $autoRaw -match '^(?i:true|false)$') {
+        $auto = [bool]::Parse($autoRaw)
+      }
+      else {
+        throw '自动调节字段无效。'
+      }
+    }
+
+    $isCustom = ($normalizedWatts -lt 12 -or $normalizedWatts -gt 24 -or ([math]::Abs($normalizedWatts - [math]::Floor($normalizedWatts)) -gt 1e-9) -or (([int][math]::Round($normalizedWatts) % 2) -ne 0))
+    $customRaw = Get-PowerSettingsPropertyValue -Object $saved -Name 'IsCustom'
+    if ($customRaw -is [bool]) {
+      $isCustom = [bool]$customRaw
+    }
+    elseif ($customRaw -is [string] -and $customRaw -match '^(?i:true|false)$') {
+      $isCustom = [bool]::Parse($customRaw)
+    }
+
+    $updatedAt = Get-PowerSettingsPropertyValue -Object $saved -Name 'UpdatedAt'
+    if ($null -ne $updatedAt) { $result.UpdatedAt = [string]$updatedAt }
+
+    $result.MaximumTargetWatts = $normalizedWatts
+    $result.AutoAdjust = $auto
+    $result.IsCustom = $isCustom
+    $result.Success = $true
+    $result.ErrorMessage = ''
+    return $result
+  }
+  catch {
+    $result.Success = $false
+    $result.ErrorMessage = $_.Exception.Message
+    return $result
+  }
+}
+
+function Get-NextPowerSettingsRevision {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  $current = Read-PowerSettingsFile -Path $Path
+  if ($current.Success) {
+    return [int]($current.Revision + 1)
+  }
+  return 1
+}
+
+function Save-PowerSettingsFile {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][double]$MaximumTargetWatts,
+    [Parameter(Mandatory = $true)][bool]$AutoAdjust,
+    [bool]$IsCustom = $false
+  )
+  $reason = ''
+  if (-not (Test-ValidWattsValue -Value $MaximumTargetWatts -Reason ([ref]$reason))) {
+    throw ('功耗设置无效：' + $reason)
+  }
+  $normalized = [math]::Round($MaximumTargetWatts, $script:WattsMaxDecimals, [System.MidpointRounding]::AwayFromZero)
+  $revision = Get-NextPowerSettingsRevision -Path $Path
+  $settings = [pscustomobject]@{
+    SchemaVersion = $script:PowerSettingsCurrentSchemaVersion
+    Revision = [int]$revision
+    MaximumTargetWatts = $normalized
+    AutoAdjust = $AutoAdjust
+    IsCustom = $IsCustom
+    UpdatedAt = [DateTimeOffset]::Now.ToString('o')
+  }
+  Write-AtomicJsonFile -Path $Path -Object $settings
+  return $settings
+}
+
+function Test-PowerSettingsHasReceipt {
+  param([AllowNull()][object]$State)
+  if ($null -eq $State) { return $false }
+  $revisionRaw = Get-PowerSettingsPropertyValue -Object $State -Name 'AppliedConfigRevision'
+  $schemaRaw = Get-PowerSettingsPropertyValue -Object $State -Name 'AppliedConfigSchemaVersion'
+  if ($null -eq $revisionRaw -or $null -eq $schemaRaw) { return $false }
+  $parsedRevision = 0
+  $parsedSchema = 0
+  if (-not (ConvertTo-PowerSettingsInteger -Value $revisionRaw -Parsed ([ref]$parsedRevision))) { return $false }
+  if (-not (ConvertTo-PowerSettingsInteger -Value $schemaRaw -Parsed ([ref]$parsedSchema))) { return $false }
+  return $true
+}
+
+function Test-PowerSettingsReceiptMatches {
+  param([object]$Settings, [AllowNull()][object]$State)
+  if ($null -eq $Settings -or -not [bool]$Settings.Success) { return $false }
+  if ($null -eq $State) { return $false }
+  if (-not (Test-PowerSettingsHasReceipt -State $State)) { return $false }
+  try {
+    $appliedRevision = [int](Get-PowerSettingsPropertyValue -Object $State -Name 'AppliedConfigRevision')
+    $appliedSchema = [int](Get-PowerSettingsPropertyValue -Object $State -Name 'AppliedConfigSchemaVersion')
+    $stateWatts = [double](Get-PowerSettingsPropertyValue -Object $State -Name 'MaximumTargetWatts')
+    $stateAuto = [bool](Get-PowerSettingsPropertyValue -Object $State -Name 'AutoAdjust')
+  }
+  catch {
+    return $false
+  }
+  if ($appliedRevision -ne [int]$Settings.Revision) { return $false }
+  if ($appliedSchema -ne [int]$Settings.SchemaVersion) { return $false }
+  if ([math]::Abs($stateWatts - [double]$Settings.MaximumTargetWatts) -gt 1e-9) { return $false }
+  if ($stateAuto -ne [bool]$Settings.AutoAdjust) { return $false }
+  return $true
+}
+
+function ConvertTo-PowerSettingsUtcDateTime {
+  param([AllowNull()][object]$Value)
+  if ($null -eq $Value) { return $null }
+  if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime }
+  if ($Value -is [DateTime]) {
+    $dateValue = [DateTime]$Value
+    if ($dateValue.Kind -eq [DateTimeKind]::Unspecified) {
+      return [DateTime]::SpecifyKind($dateValue, [DateTimeKind]::Utc)
+    }
+    return $dateValue.ToUniversalTime()
+  }
+  $parsed = [DateTime]::MinValue
+  $styles = [System.Globalization.DateTimeStyles]::RoundtripKind
+  $culture = [System.Globalization.CultureInfo]::InvariantCulture
+  if ([DateTime]::TryParse([string]$Value, $culture, $styles, [ref]$parsed)) {
+    if ($parsed.Kind -eq [DateTimeKind]::Unspecified) {
+      return [DateTime]::SpecifyKind($parsed, [DateTimeKind]::Utc)
+    }
+    return $parsed.ToUniversalTime()
+  }
+  return $null
+}
+
+function Test-PowerSettingsWorkerAlive {
+  param(
+    [AllowNull()][object]$State,
+    [double]$HeartbeatTimeoutSeconds = 30,
+    [DateTime]$NowUtc = [DateTime]::UtcNow
+  )
+  if ($null -eq $State) { return $false }
+  $pidRaw = Get-PowerSettingsPropertyValue -Object $State -Name 'WorkerPid'
+  $heartbeatRaw = Get-PowerSettingsPropertyValue -Object $State -Name 'HeartbeatUtc'
+  if ($null -eq $pidRaw -or $null -eq $heartbeatRaw) { return $false }
+  $workerPid = 0
+  if (-not [int]::TryParse([string]$pidRaw, [ref]$workerPid) -or $workerPid -le 0) { return $false }
+  $process = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
+  if ($null -eq $process) { return $false }
+  $heartbeat = ConvertTo-PowerSettingsUtcDateTime -Value $heartbeatRaw
+  if ($null -eq $heartbeat) { return $false }
+  $ageSeconds = ($NowUtc.ToUniversalTime() - $heartbeat).TotalSeconds
+  return ($ageSeconds -ge -5 -and $ageSeconds -le $HeartbeatTimeoutSeconds)
+}
+
+function Get-PowerSettingsReceiptStatus {
+  param(
+    [Parameter(Mandatory = $true)][object]$Settings,
+    [AllowNull()][object]$State,
+    [bool]$StateExists = $false,
+    [bool]$WorkerAlive = $false,
+    [double]$WaitSeconds = 0,
+    [double]$TimeoutSeconds = 15
+  )
+  if (-not [bool]$Settings.Success) {
+    $reason = [string]$Settings.ErrorMessage
+    if ([string]::IsNullOrWhiteSpace($reason)) { $reason = '配置无效。' }
+    if ($WorkerAlive -and $StateExists -and $null -ne $State) {
+      $stateError = [string](Get-PowerSettingsPropertyValue -Object $State -Name 'ConfigApplyError')
+      if (-not [string]::IsNullOrWhiteSpace($stateError)) { $reason = $stateError }
+    }
+    return [pscustomobject]@{
+      Status = 'ApplyFailed'
+      Text = ('应用失败：{0} 后台继续使用上次有效设置。' -f $reason)
+    }
+  }
+  if (-not $StateExists -or $null -eq $State -or -not $WorkerAlive) {
+    return [pscustomobject]@{
+      Status = 'Idle'
+      Text = '已保存，省电未运行，下次开启时生效'
+    }
+  }
+  if (-not (Test-PowerSettingsHasReceipt -State $State)) {
+    return [pscustomobject]@{
+      Status = 'UnknownLegacy'
+      Text = '后台版本较旧，无法确认应用状态，请执行一次 -Off 后再 -On'
+    }
+  }
+  $errorText = [string](Get-PowerSettingsPropertyValue -Object $State -Name 'ConfigApplyError')
+  $errorRevisionRaw = Get-PowerSettingsPropertyValue -Object $State -Name 'ConfigApplyErrorRevision'
+  $errorRevision = 0
+  if ($null -ne $errorRevisionRaw) {
+    [void][int]::TryParse([string]$errorRevisionRaw, [ref]$errorRevision)
+  }
+  if (-not [string]::IsNullOrWhiteSpace($errorText) -and $errorRevision -eq [int]$Settings.Revision) {
+    return [pscustomobject]@{
+      Status = 'ApplyFailed'
+      Text = ('应用失败：{0} 后台继续使用上次有效设置。' -f $errorText)
+    }
+  }
+  if (Test-PowerSettingsReceiptMatches -Settings $Settings -State $State) {
+    return [pscustomobject]@{
+      Status = 'Applied'
+      Text = ('已生效（后台已采用，修订 {0}）' -f [int]$Settings.Revision)
+    }
+  }
+  if ($WaitSeconds -ge $TimeoutSeconds) {
+    return [pscustomobject]@{
+      Status = 'Timeout'
+      Text = '等待后台应用（设置已保存，可稍后重新打开查看）'
+    }
+  }
+  return [pscustomobject]@{
+    Status = 'Waiting'
+    Text = ('已保存，等待后台应用…（修订 {0}）' -f [int]$Settings.Revision)
+  }
+}

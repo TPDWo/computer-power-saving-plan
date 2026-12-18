@@ -76,6 +76,8 @@ function Copy-ControlSettings {
   return [pscustomobject]@{
     MaximumTargetWatts = [double]$Settings.MaximumTargetWatts
     AutoAdjust = [bool]$Settings.AutoAdjust
+    SchemaVersion = [int]$Settings.SchemaVersion
+    Revision = [int]$Settings.Revision
   }
 }
 
@@ -83,80 +85,156 @@ function Read-ControlSettings {
   $defaultSettings = [pscustomobject]@{
     MaximumTargetWatts = [double]$script:WattsDefault
     AutoAdjust = $true
+    SchemaVersion = 1
+    Revision = 0
   }
-  $fallback = $defaultSettings
+  $fallback = Copy-ControlSettings -Settings $defaultSettings
   if ($null -ne $script:LastValidControlSettings) {
     $fallback = Copy-ControlSettings -Settings $script:LastValidControlSettings
   }
 
-  if (-not (Test-Path -LiteralPath $SettingsPath)) {
+  $parsed = Read-PowerSettingsFile -Path $SettingsPath
+  if (-not $parsed.FileExists) {
     $missingMessage = '功耗设置文件不存在，继续使用当前有效设置。'
     if ($script:LastSettingsError -ne $missingMessage) {
       Write-Log $missingMessage
       $script:LastSettingsError = $missingMessage
     }
-    if ($null -ne $script:LastValidControlSettings) {
-      return $fallback
+    if ($null -eq $script:LastValidControlSettings) {
+      $script:LastValidControlSettings = Copy-ControlSettings -Settings $defaultSettings
     }
-    $script:LastValidControlSettings = Copy-ControlSettings -Settings $defaultSettings
-    return $defaultSettings
+    return [pscustomobject]@{
+      MaximumTargetWatts = [double]$fallback.MaximumTargetWatts
+      AutoAdjust = [bool]$fallback.AutoAdjust
+      SchemaVersion = [int]$fallback.SchemaVersion
+      Revision = [int]$fallback.Revision
+      ReadSucceeded = $false
+      ErrorMessage = $missingMessage
+      ErrorRevision = 0
+    }
   }
 
-  try {
-    $saved = Get-Content -LiteralPath $SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($null -eq $saved) { throw '配置文件内容为空。' }
-    $rawWatts = $saved.MaximumTargetWatts
-    if ($null -eq $rawWatts) { throw '缺少瓦数字段。' }
-    $parsed = 0.0
-    $reason = ''
-    $wattsValid = $false
-    if ($rawWatts -is [string]) {
-      $wattsValid = ConvertTo-ValidWatts -Text $rawWatts -Value ([ref]$parsed) -Reason ([ref]$reason)
-    }
-    else {
-      try {
-        $parsed = [double]$rawWatts
-        $wattsValid = Test-ValidWattsValue -Value $parsed -Reason ([ref]$reason)
-      }
-      catch {
-        $wattsValid = $false
-        $reason = Get-WattsFormatHint
-      }
-    }
-    if (-not $wattsValid) { throw ('瓦数无效：' + $reason) }
-
-    $auto = $true
-    if ($null -ne $saved.AutoAdjust) {
-      if ($saved.AutoAdjust -is [bool]) {
-        $auto = [bool]$saved.AutoAdjust
-      }
-      elseif ([string]$saved.AutoAdjust -match '^(?i:true|false)$') {
-        $auto = [bool]::Parse([string]$saved.AutoAdjust)
-      }
-      else {
-        throw '自动调节字段无效。'
-      }
-    }
-
-    $validSettings = [pscustomobject]@{
-      MaximumTargetWatts = [math]::Round($parsed, $script:WattsMaxDecimals, [System.MidpointRounding]::AwayFromZero)
-      AutoAdjust = $auto
-    }
-    $script:LastValidControlSettings = Copy-ControlSettings -Settings $validSettings
-    if (-not [string]::IsNullOrEmpty($script:LastSettingsError)) {
-      Write-Log '功耗设置已恢复有效。'
-      $script:LastSettingsError = ''
-    }
-    return $validSettings
-  }
-  catch {
-    $errorMessage = '功耗设置读取失败，继续使用上次有效设置：' + $_.Exception.Message
+  if (-not $parsed.Success) {
+    $errorMessage = '功耗设置读取失败，继续使用上次有效设置：' + $parsed.ErrorMessage
     if ($script:LastSettingsError -ne $errorMessage) {
       Write-Log $errorMessage
       $script:LastSettingsError = $errorMessage
     }
-    return $fallback
+    return [pscustomobject]@{
+      MaximumTargetWatts = [double]$fallback.MaximumTargetWatts
+      AutoAdjust = [bool]$fallback.AutoAdjust
+      SchemaVersion = [int]$fallback.SchemaVersion
+      Revision = [int]$fallback.Revision
+      ReadSucceeded = $false
+      ErrorMessage = $errorMessage
+      ErrorRevision = [int]$parsed.Revision
+    }
   }
+
+  $validSettings = [pscustomobject]@{
+    MaximumTargetWatts = [double]$parsed.MaximumTargetWatts
+    AutoAdjust = [bool]$parsed.AutoAdjust
+    SchemaVersion = [int]$parsed.SchemaVersion
+    Revision = [int]$parsed.Revision
+  }
+  $script:LastValidControlSettings = Copy-ControlSettings -Settings $validSettings
+  if (-not [string]::IsNullOrEmpty($script:LastSettingsError)) {
+    Write-Log '功耗设置已恢复有效。'
+    $script:LastSettingsError = ''
+  }
+  return [pscustomobject]@{
+    MaximumTargetWatts = [double]$validSettings.MaximumTargetWatts
+    AutoAdjust = [bool]$validSettings.AutoAdjust
+    SchemaVersion = [int]$validSettings.SchemaVersion
+    Revision = [int]$validSettings.Revision
+    ReadSucceeded = $true
+    ErrorMessage = ''
+    ErrorRevision = 0
+  }
+}
+
+function Set-StateMemberValue {
+  param([Parameter(Mandatory = $true)][object]$Object, [Parameter(Mandatory = $true)][string]$Name, [AllowNull()][object]$Value)
+  if ($null -eq $Object.PSObject.Properties[$Name]) {
+    $Object | Add-Member -NotePropertyName $Name -NotePropertyValue $Value
+  }
+  else {
+    $Object.$Name = $Value
+  }
+}
+
+function Update-WorkerConfigReceipt {
+  param(
+    [Parameter(Mandatory = $true)][object]$State,
+    [Parameter(Mandatory = $true)][object]$Control,
+    [DateTime]$NowUtc = [DateTime]::UtcNow
+  )
+  $result = [pscustomobject]@{
+    ControlChanged = $false
+    ReceiptChanged = $false
+    ErrorChanged = $false
+    ErrorCleared = $false
+  }
+
+  if ([bool]$Control.ReadSucceeded) {
+    $newCap = [double]$Control.MaximumTargetWatts
+    $newAuto = [bool]$Control.AutoAdjust
+    $controlChanged = ($newCap -ne [double]$State.MaximumTargetWatts -or $newAuto -ne [bool]$State.AutoAdjust)
+    $receiptMatches = $false
+    if (Test-PowerSettingsHasReceipt -State $State) {
+      $appliedRevision = [int](Get-PowerSettingsPropertyValue -Object $State -Name 'AppliedConfigRevision')
+      $appliedSchema = [int](Get-PowerSettingsPropertyValue -Object $State -Name 'AppliedConfigSchemaVersion')
+      $receiptMatches = (
+        $appliedRevision -eq [int]$Control.Revision -and
+        $appliedSchema -eq [int]$Control.SchemaVersion -and
+        [math]::Abs([double]$State.MaximumTargetWatts - $newCap) -le 1e-9 -and
+        [bool]$State.AutoAdjust -eq $newAuto
+      )
+    }
+
+    if ($controlChanged) {
+      $State.MaximumTargetWatts = $newCap
+      $State.AutoAdjust = $newAuto
+      $result.ControlChanged = $true
+    }
+    if (-not $receiptMatches -or $controlChanged) {
+      Set-StateMemberValue -Object $State -Name 'AppliedConfigSchemaVersion' -Value ([int]$Control.SchemaVersion)
+      Set-StateMemberValue -Object $State -Name 'AppliedConfigRevision' -Value ([int]$Control.Revision)
+      Set-StateMemberValue -Object $State -Name 'ConfigAppliedAtUtc' -Value $NowUtc.ToString('o')
+      $result.ReceiptChanged = $true
+    }
+
+    $oldError = [string](Get-PowerSettingsPropertyValue -Object $State -Name 'ConfigApplyError')
+    $oldErrorRevisionRaw = Get-PowerSettingsPropertyValue -Object $State -Name 'ConfigApplyErrorRevision'
+    $oldErrorRevision = 0
+    if ($null -ne $oldErrorRevisionRaw) {
+      [void][int]::TryParse([string]$oldErrorRevisionRaw, [ref]$oldErrorRevision)
+    }
+    if (-not [string]::IsNullOrEmpty($oldError) -or $oldErrorRevision -ne 0) {
+      Set-StateMemberValue -Object $State -Name 'ConfigApplyError' -Value ''
+      Set-StateMemberValue -Object $State -Name 'ConfigApplyErrorRevision' -Value 0
+      Set-StateMemberValue -Object $State -Name 'ConfigApplyErrorAtUtc' -Value ''
+      $result.ErrorCleared = $true
+    }
+  }
+  else {
+    $errorText = [string]$Control.ErrorMessage
+    $errorRevision = [int]$Control.ErrorRevision
+    $oldError = [string](Get-PowerSettingsPropertyValue -Object $State -Name 'ConfigApplyError')
+    $oldErrorRevisionRaw = Get-PowerSettingsPropertyValue -Object $State -Name 'ConfigApplyErrorRevision'
+    $oldErrorRevision = 0
+    if ($null -ne $oldErrorRevisionRaw) {
+      [void][int]::TryParse([string]$oldErrorRevisionRaw, [ref]$oldErrorRevision)
+    }
+    $oldErrorAt = [string](Get-PowerSettingsPropertyValue -Object $State -Name 'ConfigApplyErrorAtUtc')
+    if ($oldError -ne $errorText -or $oldErrorRevision -ne $errorRevision -or [string]::IsNullOrEmpty($oldErrorAt)) {
+      Set-StateMemberValue -Object $State -Name 'ConfigApplyError' -Value $errorText
+      Set-StateMemberValue -Object $State -Name 'ConfigApplyErrorRevision' -Value $errorRevision
+      Set-StateMemberValue -Object $State -Name 'ConfigApplyErrorAtUtc' -Value $NowUtc.ToString('o')
+      $result.ErrorChanged = $true
+    }
+  }
+  return $result
 }
 
 function Open-PowerControlWindow {
@@ -1016,6 +1094,10 @@ function Start-Worker {
       if ($null -ne $selfProcess) {
         try { $workerStartUtc = $selfProcess.StartTime.ToUniversalTime() } catch { }
       }
+      $nowUtcText = [DateTime]::UtcNow.ToString('o')
+      $initialApplyError = if ($control.ReadSucceeded) { '' } else { [string]$control.ErrorMessage }
+      $initialErrorRevision = if ($control.ReadSucceeded) { 0 } else { [int]$control.ErrorRevision }
+      $initialErrorAt = if ($control.ReadSucceeded) { '' } else { $nowUtcText }
       $state = [pscustomobject]@{
         OriginalSchemeGuid = $original
         SaverSchemeGuid = $saver
@@ -1023,11 +1105,17 @@ function Start-Worker {
         TargetWatts = $target
         MaximumTargetWatts = $cap
         AutoAdjust = $autoAdjust
+        AppliedConfigSchemaVersion = [int]$control.SchemaVersion
+        AppliedConfigRevision = [int]$control.Revision
+        ConfigAppliedAtUtc = $nowUtcText
+        ConfigApplyError = $initialApplyError
+        ConfigApplyErrorRevision = $initialErrorRevision
+        ConfigApplyErrorAtUtc = $initialErrorAt
         TransactionId = [string]$transaction.TransactionId
         WorkerInstanceId = $workerInstanceId
         WorkerPid = $PID
         WorkerStartTimeUtc = $workerStartUtc.ToString('o')
-        HeartbeatUtc = [DateTime]::UtcNow.ToString('o')
+        HeartbeatUtc = $nowUtcText
         StartedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
       }
       Save-State -State $state
@@ -1069,7 +1157,21 @@ function Start-Worker {
       }
 
       $state.HeartbeatUtc = [DateTime]::UtcNow.ToString('o')
+
+      $control = Read-ControlSettings
+      $configUpdate = Update-WorkerConfigReceipt -State $state -Control $control -NowUtc ([DateTime]::UtcNow)
       Save-State -State $state
+      $cap = [double]$state.MaximumTargetWatts
+      $autoAdjust = [bool]$state.AutoAdjust
+
+      if ($configUpdate.ControlChanged) {
+        $lastAdjust = (Get-Date).AddSeconds(-$AdjustSeconds)
+        Write-Log "已应用调节窗口设置：软上限$($cap)W，自动调节=$autoAdjust。"
+        Send-NotificationRequest -Title '功耗设置已更新' -Message "软上限 $($cap.ToString('0.#'))W｜自动调节 $(if ($autoAdjust) { '已开启' } else { '已关闭' })" -Silent -QueueDir $NotificationQueueDir
+      }
+      elseif ($configUpdate.ReceiptChanged) {
+        Write-Log "已确认配置修订号 $([int]$state.AppliedConfigRevision)（控制参数未变化）。"
+      }
 
       $reading = Get-BatteryReading
       if ($null -eq $reading) {
@@ -1077,19 +1179,9 @@ function Start-Worker {
         continue
       }
 
-      $control = Read-ControlSettings
-      $newCap = [double]$control.MaximumTargetWatts
-      $newAutoAdjust = [bool]$control.AutoAdjust
-      if ($newCap -ne [double]$state.MaximumTargetWatts -or $newAutoAdjust -ne [bool]$state.AutoAdjust) {
-        $cap = $newCap
-        $autoAdjust = $newAutoAdjust
-        $state.MaximumTargetWatts = $cap
-        $state.AutoAdjust = $autoAdjust
+      if ($configUpdate.ControlChanged) {
         $state.TargetWatts = Get-DynamicTarget -ChargePercent $reading.ChargePercent -CpuLoad $reading.CpuLoad -Cap $cap -AutoAdjust $autoAdjust
         Save-State -State $state
-        $lastAdjust = (Get-Date).AddSeconds(-$AdjustSeconds)
-        Write-Log "已应用调节窗口设置：软上限$($cap)W，自动调节=$autoAdjust。"
-        Send-NotificationRequest -Title '功耗设置已更新' -Message "软上限 $($cap.ToString('0.#'))W｜自动调节 $(if ($autoAdjust) { '已开启' } else { '已关闭' })" -Silent -QueueDir $NotificationQueueDir
       }
 
       $active = Get-ActiveSchemeGuid
