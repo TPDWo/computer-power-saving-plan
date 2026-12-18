@@ -108,17 +108,25 @@ try {
   # 2. 静态检查：worker 和界面入口不再直接启动管理员 wscript，并能识别提权进程
   $batterySource = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'PowerSavingWorker.ps1'), [System.Text.Encoding]::UTF8)
   $uiSource = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'PowerControlUi.ps1'), [System.Text.Encoding]::UTF8)
+  $settingsSource = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'SettingsValidation.ps1'), [System.Text.Encoding]::UTF8)
   $launchSource = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'UiLauncher.ps1'), [System.Text.Encoding]::UTF8)
   Assert-True ($batterySource.Contains(". (Join-Path `$PSScriptRoot 'UiLauncher.ps1')")) 'worker 脚本加载界面启动模块'
   Assert-True ($batterySource.Contains('Start-UserUiProcess -LauncherPath $UiHostLauncherPath')) 'worker 托盘入口使用统一普通权限启动 helper'
   Assert-True (-not $batterySource.Contains('Start-Process -FilePath "$env:SystemRoot\System32\wscript.exe"')) 'worker 脚本不再保留直接 wscript 管理员回退'
-  Assert-True ($uiSource.Contains('-not $StatusProbe -and (Test-ProcessElevated)')) '界面入口检测管理员权限并避免重复重拉'
+  Assert-True ($uiSource.Contains('-not $StatusProbe -and -not $TrayMenuProbe -and (Test-ProcessElevated)')) '界面入口检测管理员权限并避免重复重拉'
   Assert-True ($uiSource.Contains('Start-UserUiProcess -LauncherPath $deElevatedLauncher')) '管理员启动界面时通过普通权限 helper 重拉'
   Assert-True ($launchSource.Contains('$definition.Principal.RunLevel = 0')) '任务计划回退明确使用最低权限'
   Assert-True ($launchSource.Contains('$definition.Principal.LogonType = 3')) '任务计划回退使用当前用户交互式令牌'
   Assert-True ($launchSource.Contains('DisallowStartIfOnBatteries = $false')) '任务计划回退不因电池供电拒绝启动'
   Assert-True ($launchSource.Contains('DeleteTask')) '任务计划回退在 finally 中删除临时任务'
   Assert-True (-not ($launchSource -match 'Start-Process[^\r\n]*wscript\.exe')) '界面启动模块不直接以管理员进程启动 wscript.exe'
+  Assert-True ($uiSource.Contains("`$hostExitMenuItem.Text = '关闭程序'")) '托盘右键菜单提供关闭程序入口'
+  Assert-True ($uiSource.Contains('[void]$script:HostTrayMenu.Items.Add($hostExitMenuItem)')) '关闭程序入口实际加入托盘菜单'
+  Assert-True ($uiSource.Contains('$StopPath = $AppPaths.StopPath')) '界面脚本解析停止请求路径'
+  Assert-True ($uiSource.Contains('Request-PowerSavingWorkerStop -StatePath $StatePath -StopPath $StopPath')) '关闭程序时调用受控的停止请求 helper'
+  Assert-True ($settingsSource.Contains('function Request-PowerSavingWorkerStop')) '停止请求 helper 已实现'
+  Assert-True ($settingsSource.Contains('Test-PowerSettingsWorkerAlive -State $state -NowUtc $NowUtc')) '停止请求只发给确认存活的后台 worker'
+  Assert-True ($settingsSource.Contains('Write-AtomicTextFile -Path $StopPath -Content ''stop''')) '停止请求 helper 写入原子停止标记'
 
   # 3. 两个 VBS 均为 UTF-16 LE BOM，且不写死旧路径
   $vbsNames = @('OpenPowerControl.vbs', 'StartPowerTray.vbs')
