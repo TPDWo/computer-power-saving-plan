@@ -13,7 +13,9 @@ param(
   [Parameter(DontShow = $true)]
   [switch]$StatusProbe,
   [Parameter(DontShow = $true)]
-  [switch]$TrayMenuProbe
+  [switch]$TrayMenuProbe,
+  [Parameter(DontShow = $true)]
+  [switch]$TrayStartupProbe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'WindowLayout.ps1')
 . (Join-Path $PSScriptRoot 'UiLauncher.ps1')
 
-if (-not $ValidateOnly -and -not $UiLaunchRequested -and -not $StatusProbe -and -not $TrayMenuProbe -and (Test-PowerSavingPlanProcessElevated)) {
+if (-not $ValidateOnly -and -not $UiLaunchRequested -and -not $StatusProbe -and -not $TrayMenuProbe -and -not $TrayStartupProbe -and (Test-PowerSavingPlanProcessElevated)) {
   $deElevatedLauncher = if ($TrayHost) { Join-Path $PSScriptRoot 'StartPowerTray.vbs' } else { Join-Path $PSScriptRoot 'OpenPowerControl.vbs' }
   if (-not (Test-Path -LiteralPath $deElevatedLauncher)) {
     throw "找不到界面启动器：$deElevatedLauncher"
@@ -36,7 +38,7 @@ if (-not $ValidateOnly -and -not $UiLaunchRequested -and -not $StatusProbe -and 
 }
 
 $probeDataRoot = ''
-if ($StatusProbe -or $TrayMenuProbe) {
+if ($StatusProbe -or $TrayMenuProbe -or $TrayStartupProbe) {
   # 探针只读：允许测试用环境变量隔离数据目录，即使当前进程是管理员。
   $probeDataRoot = [System.Environment]::GetEnvironmentVariable('POWER_SAVING_PLAN_DATA_ROOT', 'Process')
   if ([string]::IsNullOrWhiteSpace($probeDataRoot)) { $probeDataRoot = '' }
@@ -52,6 +54,11 @@ $TrayIconPath = $AppPaths.TrayIconPath
 $LogPath = $AppPaths.LogPath
 $TrayMutexName = 'Local\PowerSavingPlan.TrayHost'
 $UiMutexName = 'Local\PowerSavingPlan.UiWindow'
+if ($TrayStartupProbe) {
+  # 启动冒烟测试使用独立互斥锁，避免与本机正在运行的托盘宿主互相干扰。
+  $TrayMutexName += '.Probe' + $PID
+  $UiMutexName += '.Probe' + $PID
+}
 $watts = $script:WattsDefault
 $autoAdjust = $true
 $isCustom = $false
@@ -1848,7 +1855,9 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
     $script:HostTray.Dispose()
     exit 0
   }
-  $script:HostTray.Visible = $true
+  if (-not $TrayStartupProbe) {
+    $script:HostTray.Visible = $true
+  }
   $script:LastTrayHeartbeatUtc = [DateTime]::UtcNow
   try {
     Ensure-PowerSavingPlanParentDirectory -FilePath $ReadyPath
@@ -1896,12 +1905,19 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
   # worker 显式执行 -On 时会在启动托盘前写入内部显示请求；托盘宿主自行读取该请求并弹出主界面，
   # 不依赖 explorer.exe 或任务计划向 VBS 传递额外参数。
   $startupShowRequested = $false
-  if (Test-Path -LiteralPath $StatePath -and (Test-Path -LiteralPath $SignalPath)) {
+  if ((Test-Path -LiteralPath $StatePath) -and (Test-Path -LiteralPath $SignalPath)) {
     Remove-Item -LiteralPath $SignalPath -Force -ErrorAction SilentlyContinue
     $startupShowRequested = $true
   }
   if ($ShowOnStart -or $startupShowRequested) {
-    Show-PreloadedMenu
+    if ($TrayStartupProbe) {
+      if ($startupShowRequested) {
+        Write-TrayHostLog ('托盘启动探针已消费显示请求 PID=' + $PID)
+      }
+    }
+    else {
+      Show-PreloadedMenu
+    }
   }
   try {
     # 使用WPF Dispatcher消息循环，确保预加载窗口中的TextBox能接收键盘输入。
