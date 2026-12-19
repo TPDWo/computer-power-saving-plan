@@ -49,6 +49,8 @@ $TrayHostScriptPath = Join-Path $PSScriptRoot 'PowerControlUi.ps1'
 $TrayHealthCheckIntervalSeconds = 2
 $TrayLaunchGraceSeconds = 6
 $TrayRestartCooldownSeconds = 10
+$TrayHealthFailureThreshold = 3
+$TrayHealthConfirmSeconds = 10
 $SampleSeconds = 5
 $AdjustSeconds = 30
 $SchemeCheckSeconds = 30
@@ -443,9 +445,10 @@ function Test-SchemeCheckDue {
 }
 
 function Read-State {
-  if (-not (Test-Path -LiteralPath $StatePath)) { return $null }
   try {
-    return Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $stateText = Read-SharedTextFile -Path $StatePath
+    if ($null -eq $stateText) { return $null }
+    return $stateText | ConvertFrom-Json
   }
   catch {
     return $null
@@ -453,9 +456,10 @@ function Read-State {
 }
 
 function Read-Transaction {
-  if (-not (Test-Path -LiteralPath $TransactionPath)) { return $null }
   try {
-    $transaction = Get-Content -LiteralPath $TransactionPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $transactionText = Read-SharedTextFile -Path $TransactionPath
+    if ($null -eq $transactionText) { return $null }
+    $transaction = $transactionText | ConvertFrom-Json
     if ($null -eq $transaction) { throw '内容为空。' }
     return $transaction
   }
@@ -845,9 +849,9 @@ function Restore-PowerSaving {
   param([string]$Reason)
 
   $transaction = Read-Transaction
-  $stateFileExists = Test-Path -LiteralPath $StatePath
   $state = Read-State
-  if ($stateFileExists -and $null -eq $state -and $null -eq $transaction) {
+  # 读取完成后再核对是否存在，避免先 Test-Path 再读取时撞上原子替换而误报“状态文件损坏”。
+  if ($null -eq $state -and $null -eq $transaction -and (Test-Path -LiteralPath $StatePath)) {
     throw "运行状态文件损坏且没有电源方案事务记录，无法安全恢复：$StatePath"
   }
   if ($null -eq $transaction -and $null -eq $state) {
@@ -1011,10 +1015,9 @@ function Enable-PowerSaving {
       Write-Log '检测到上次控制命令异常退出留下的互斥锁，已接管。'
     }
 
-    $stateFileExists = Test-Path -LiteralPath $StatePath
     $state = Read-State
     $transaction = Read-Transaction
-    if ($stateFileExists -and $null -eq $state -and $null -eq $transaction) {
+    if ($null -eq $state -and $null -eq $transaction -and (Test-Path -LiteralPath $StatePath)) {
       throw "运行状态文件损坏且没有电源方案事务记录，无法安全判断电源方案状态，请检查后重试。"
     }
     $health = Get-WorkerHealth -State $state
@@ -1094,10 +1097,9 @@ function Disable-PowerSaving {
       Write-Log '检测到上次控制命令异常退出留下的互斥锁，已接管。'
     }
 
-    $stateFileExists = Test-Path -LiteralPath $StatePath
     $state = Read-State
     $transaction = Read-Transaction
-    if ($stateFileExists -and $null -eq $state -and $null -eq $transaction) {
+    if ($null -eq $state -and $null -eq $transaction -and (Test-Path -LiteralPath $StatePath)) {
       throw "运行状态文件损坏且没有电源方案事务记录，无法安全判断电源方案状态，请检查后重试。"
     }
     $health = Get-WorkerHealth -State $state
@@ -1190,14 +1192,13 @@ function Start-Worker {
       Write-Log '检测到上次后台worker异常退出留下的互斥锁，已接管并继续启动。'
     }
 
-    $existingFileExists = Test-Path -LiteralPath $StatePath
     $existing = Read-State
     $existingTransaction = Read-Transaction
     if ($null -ne $existingTransaction) {
       Write-Log '检测到未完成的电源方案事务，拒绝直接启动worker；请通过 -On 或 -Off 执行恢复。'
       return
     }
-    if ($existingFileExists -and $null -eq $existing) {
+    if ($null -eq $existing -and (Test-Path -LiteralPath $StatePath)) {
       Write-Log '检测到损坏的运行状态文件且没有事务记录，拒绝直接启动worker；请检查后通过 -On 或 -Off 处理。'
       return
     }
@@ -1342,6 +1343,9 @@ function Start-Worker {
   $lastGpuSignature = Get-GpuStateSignature
   $lastTrayHealthCheckUtc = [DateTime]::MinValue
   $lastTrayRestartUtc = [DateTime]::MinValue
+  $trayHealthFailureCount = 0
+  $trayHealthFirstFailureUtc = [DateTime]::MinValue
+  $trayHealthLastReason = ''
 
   try {
     while ($true) {
@@ -1357,24 +1361,56 @@ function Start-Worker {
       }
 
       # 托盘宿主失联看门狗：心跳过期、进程消失或 ready 文件损坏时清理残留并重建。
+      # 单次读取失败或短暂卡顿不立即杀宿主，必须连续失败达到阈值并持续足够时间。
       $trayCheckNow = [DateTime]::UtcNow
       if (($trayCheckNow - $lastTrayHealthCheckUtc).TotalSeconds -ge $TrayHealthCheckIntervalSeconds) {
         $lastTrayHealthCheckUtc = $trayCheckNow
         try {
-          if (-not (Test-TrayHostHealthy -ReadyPath $TrayHostReadyPath -NowUtc $trayCheckNow)) {
-            if (($trayCheckNow - $trayLastLaunchUtc).TotalSeconds -ge $TrayLaunchGraceSeconds -and
-                ($trayCheckNow - $lastTrayRestartUtc).TotalSeconds -ge $TrayRestartCooldownSeconds) {
-              $staleStopped = $false
-              try { $staleStopped = Stop-StalePowerSavingTrayHost -ReadyPath $TrayHostReadyPath -ScriptPath $TrayHostScriptPath } catch { }
-              if ($staleStopped) {
-                Write-Log '检测到托盘宿主失联，已结束残留托盘进程并重新启动托盘。'
+          $trayCheck = Get-TrayHostHealthCheck -ReadyPath $TrayHostReadyPath -NowUtc $trayCheckNow
+          if ([bool]$trayCheck.Healthy) {
+            if ($trayHealthFailureCount -gt 0) {
+              try {
+                Write-Log ("托盘宿主健康检查恢复正常（此前连续失败 {0} 次，持续 {1:N1} 秒，最后原因：{2}）。" -f $trayHealthFailureCount, ($trayCheckNow - $trayHealthFirstFailureUtc).TotalSeconds, $trayHealthLastReason)
               }
-              else {
-                Write-Log '检测到托盘宿主失联，正在重新启动托盘。'
+              catch { }
+            }
+            $trayHealthFailureCount = 0
+            $trayHealthFirstFailureUtc = [DateTime]::MinValue
+            $trayHealthLastReason = ''
+          }
+          else {
+            if ($trayHealthFailureCount -eq 0) { $trayHealthFirstFailureUtc = $trayCheckNow }
+            $trayHealthFailureCount++
+            $trayHealthLastReason = [string]$trayCheck.Reason
+            $trayUnhealthySeconds = ($trayCheckNow - $trayHealthFirstFailureUtc).TotalSeconds
+            if (Test-TrayHostUnhealthyConfirmed -FailureCount $trayHealthFailureCount -UnhealthySeconds $trayUnhealthySeconds -FailureThreshold $TrayHealthFailureThreshold -ConfirmSeconds $TrayHealthConfirmSeconds) {
+              if (($trayCheckNow - $trayLastLaunchUtc).TotalSeconds -ge $TrayLaunchGraceSeconds -and
+                  ($trayCheckNow - $lastTrayRestartUtc).TotalSeconds -ge $TrayRestartCooldownSeconds) {
+                try {
+                  Write-Log ("确认托盘宿主失联（连续检查 {0} 次、持续 {1:N0} 秒，原因：{2}），准备重建托盘。" -f $trayHealthFailureCount, $trayUnhealthySeconds, $trayHealthLastReason)
+                }
+                catch { }
+                $staleStopped = $false
+                try { $staleStopped = Stop-StalePowerSavingTrayHost -ReadyPath $TrayHostReadyPath -ScriptPath $TrayHostScriptPath } catch { }
+                if ($staleStopped) {
+                  Write-Log '检测到托盘宿主失联，已结束残留托盘进程并重新启动托盘。'
+                }
+                else {
+                  Write-Log '检测到托盘宿主失联，正在重新启动托盘。'
+                }
+                $trayHealthFailureCount = 0
+                $trayHealthFirstFailureUtc = [DateTime]::MinValue
+                $trayHealthLastReason = ''
+                Initialize-TrayIcon
+                $trayLastLaunchUtc = [DateTime]::UtcNow
+                $lastTrayRestartUtc = [DateTime]::UtcNow
               }
-              Initialize-TrayIcon
-              $trayLastLaunchUtc = [DateTime]::UtcNow
-              $lastTrayRestartUtc = [DateTime]::UtcNow
+            }
+            elseif ($trayHealthFailureCount -eq 1) {
+              try {
+                Write-Log ("托盘宿主健康检查异常（已连续失败 1/{0} 次，持续观察中，原因：{1}）。" -f $TrayHealthFailureThreshold, $trayHealthLastReason)
+              }
+              catch { }
             }
           }
         }

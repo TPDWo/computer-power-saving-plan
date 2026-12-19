@@ -151,12 +151,15 @@ function Read-PowerSettingsFile {
     return $result
   }
   try {
-    if (-not (Test-Path -LiteralPath $Path)) {
+    $savedText = Read-SharedTextFile -Path $Path
+    if ($null -eq $savedText) {
+      $result.FileExists = $false
       $result.ErrorMessage = '功耗设置文件不存在。'
       return $result
     }
     $result.FileExists = $true
-    $saved = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([string]::IsNullOrWhiteSpace($savedText)) { throw '配置文件内容为空。' }
+    $saved = $savedText | ConvertFrom-Json
     if ($null -eq $saved) { throw '配置文件内容为空。' }
 
     $revisionValue = 0
@@ -384,10 +387,11 @@ function Request-PowerSavingWorkerStop {
     [DateTime]$NowUtc = [DateTime]::UtcNow
   )
   if ([string]::IsNullOrWhiteSpace($StatePath) -or [string]::IsNullOrWhiteSpace($StopPath)) { return $false }
-  if (-not [System.IO.File]::Exists($StatePath)) { return $false }
   $state = $null
   try {
-    $state = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $stateText = Read-SharedTextFile -Path $StatePath
+    if ($null -eq $stateText) { return $false }
+    $state = $stateText | ConvertFrom-Json
   }
   catch {
     return $false

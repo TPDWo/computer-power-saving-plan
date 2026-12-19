@@ -159,8 +159,8 @@ function Write-TrayHostReadyRecord {
 function Read-TrayHostReadyRecord {
   param([string]$Path)
   try {
-    if ([string]::IsNullOrWhiteSpace($Path) -or -not [System.IO.File]::Exists($Path)) { return $null }
-    $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $raw = Read-SharedTextFile -Path $Path
     if ($null -eq $raw) { return $null }
     $text = $raw.Trim().TrimStart([char]0xFEFF)
     if ([string]::IsNullOrWhiteSpace($text)) { return $null }
@@ -216,18 +216,59 @@ function Test-TrayHostProcessIdentity {
   catch { return $false }
 }
 
+function Get-TrayHostHealthCheck {
+  param(
+    [string]$ReadyPath,
+    [double]$HeartbeatTimeoutSeconds = 15,
+    [DateTime]$NowUtc = [DateTime]::UtcNow
+  )
+  if ([string]::IsNullOrWhiteSpace($ReadyPath)) {
+    return [pscustomobject]@{ Healthy = $false; Reason = 'ready 路径为空'; Record = $null; HeartbeatAgeSeconds = $null }
+  }
+  # 不先判断文件是否存在再读取，避免两次检查之间恰好遇到原子替换时误报“不存在”；
+  # Read-TrayHostReadyRecord 内部已对原子替换期间的瞬时缺失/共享冲突做有限重试。
+  $record = Read-TrayHostReadyRecord -Path $ReadyPath
+  if ($null -eq $record) {
+    $reason = if ([System.IO.File]::Exists($ReadyPath)) { 'ready 文件读取失败或内容损坏' } else { 'ready 文件不存在' }
+    return [pscustomobject]@{ Healthy = $false; Reason = $reason; Record = $null; HeartbeatAgeSeconds = $null }
+  }
+  if ([bool]$record.Legacy) {
+    return [pscustomobject]@{ Healthy = $false; Reason = '旧版纯 PID ready 文件'; Record = $record; HeartbeatAgeSeconds = $null }
+  }
+  $nowValue = $NowUtc.ToUniversalTime()
+  $ageSeconds = ($nowValue - [DateTime]$record.HeartbeatUtc).TotalSeconds
+  if ($ageSeconds -lt -5) {
+    return [pscustomobject]@{ Healthy = $false; Reason = ('心跳时间超前 {0:N1} 秒' -f (-$ageSeconds)); Record = $record; HeartbeatAgeSeconds = $ageSeconds }
+  }
+  if ($ageSeconds -gt $HeartbeatTimeoutSeconds) {
+    return [pscustomobject]@{ Healthy = $false; Reason = ('心跳已过期 {0:N1} 秒（阈值 {1} 秒）' -f $ageSeconds, $HeartbeatTimeoutSeconds); Record = $record; HeartbeatAgeSeconds = $ageSeconds }
+  }
+  if (-not (Test-TrayHostProcessIdentity -ProcessId $record.Pid -StartTimeUtc $record.StartTimeUtc)) {
+    return [pscustomobject]@{ Healthy = $false; Reason = ('PID={0} 不存在、不是 PowerShell 或启动时间不匹配' -f $record.Pid); Record = $record; HeartbeatAgeSeconds = $ageSeconds }
+  }
+  return [pscustomobject]@{ Healthy = $true; Reason = ''; Record = $record; HeartbeatAgeSeconds = $ageSeconds }
+}
+
 function Test-TrayHostHealthy {
   param(
     [string]$ReadyPath,
     [double]$HeartbeatTimeoutSeconds = 15,
     [DateTime]$NowUtc = [DateTime]::UtcNow
   )
-  $record = Read-TrayHostReadyRecord -Path $ReadyPath
-  if ($null -eq $record -or [bool]$record.Legacy) { return $false }
-  $nowValue = $NowUtc.ToUniversalTime()
-  $ageSeconds = ($nowValue - [DateTime]$record.HeartbeatUtc).TotalSeconds
-  if ($ageSeconds -lt -5 -or $ageSeconds -gt $HeartbeatTimeoutSeconds) { return $false }
-  return (Test-TrayHostProcessIdentity -ProcessId $record.Pid -StartTimeUtc $record.StartTimeUtc)
+  $check = Get-TrayHostHealthCheck -ReadyPath $ReadyPath -HeartbeatTimeoutSeconds $HeartbeatTimeoutSeconds -NowUtc $NowUtc
+  return [bool]$check.Healthy
+}
+
+function Test-TrayHostUnhealthyConfirmed {
+  # 防止单次瞬时读取失败或短暂卡顿直接杀掉健康托盘宿主：必须连续失败达到阈值且持续足够时间。
+  param(
+    [int]$FailureCount,
+    [double]$UnhealthySeconds,
+    [int]$FailureThreshold = 3,
+    [double]$ConfirmSeconds = 10
+  )
+  if ($FailureCount -lt $FailureThreshold) { return $false }
+  return ($UnhealthySeconds -ge $ConfirmSeconds)
 }
 
 function Get-PowerSavingTrayHostProcessInfo {

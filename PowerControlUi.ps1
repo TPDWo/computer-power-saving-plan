@@ -66,10 +66,18 @@ $isCustom = $false
 if ($StatusProbe) {
   # 无窗口状态探针：供自动化测试核对首启与运行态文案，不创建任何 WPF 控件。
   $probeSettings = Read-PowerSettingsFile -Path $SettingsPath
-  $probeStateExists = Test-Path -LiteralPath $StatePath
+  $probeStateExists = $false
   $probeState = $null
-  if ($probeStateExists) {
-    try { $probeState = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $probeState = $null }
+  try {
+    $probeStateText = Read-SharedTextFile -Path $StatePath
+    if ($null -ne $probeStateText) {
+      $probeStateExists = $true
+      $probeState = $probeStateText | ConvertFrom-Json
+    }
+  }
+  catch {
+    $probeState = $null
+    $probeStateExists = Test-Path -LiteralPath $StatePath
   }
   $probeAlive = $false
   if ($null -ne $probeState) { $probeAlive = Test-PowerSettingsWorkerAlive -State $probeState }
@@ -599,20 +607,21 @@ function Load-PowerSettingsFromDisk {
 }
 
 function Get-UiRuntimeSnapshot {
-  $exists = Test-Path -LiteralPath $StatePath
+  # 后台状态由 worker 原子替换，读取使用共享访问并短暂重试，避免界面闪烁为“未运行”；
+  # 不做“先判断存在再读取”的两步检查，避免两次调用之间恰好撞上原子替换而误报缺失。
+  $exists = $false
   $stateObject = $null
   $readOk = $false
-  if ($exists) {
-    # 后台状态由 worker 原子替换，读取遇到瞬时占用时短暂重试，避免界面闪烁为“未运行”。
-    for ($attempt = 0; $attempt -lt 4 -and -not $readOk; $attempt++) {
-      try {
-        if (-not (Test-Path -LiteralPath $StatePath)) { $exists = $false; break }
-        $stateObject = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($null -ne $stateObject) { $readOk = $true }
-      }
-      catch { }
-      if (-not $readOk -and $attempt -lt 3) { Start-Sleep -Milliseconds 30 }
+  for ($attempt = 0; $attempt -lt 4 -and -not $readOk; $attempt++) {
+    try {
+      $stateText = Read-SharedTextFile -Path $StatePath
+      if ($null -eq $stateText) { $exists = $false; break }
+      $exists = $true
+      $stateObject = $stateText | ConvertFrom-Json
+      if ($null -ne $stateObject) { $readOk = $true }
     }
+    catch { }
+    if (-not $readOk -and $attempt -lt 3) { Start-Sleep -Milliseconds 30 }
   }
   if (-not $exists -and -not $readOk) { $exists = Test-Path -LiteralPath $StatePath }
   $workerAlive = $false
