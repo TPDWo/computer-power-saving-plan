@@ -34,6 +34,8 @@ jobs:
     needs: test
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,6 +90,23 @@ jobs:
           name: PowerSavingPlan-${{ steps.ver.outputs.version }}
           path: out/*
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $files = @(Get-ChildItem -Path out -File | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { throw 'No release assets found in out/' }
+          gh release view "$env:TAG_NAME" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:TAG_NAME" @files --clobber
+          } else {
+            gh release create "$env:TAG_NAME" @files --title "PowerSavingPlan $env:TAG_NAME" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "GitHub Release publish failed with exit code $LASTEXITCODE" }
 
       # SignPath Foundation signing is submitted from this workflow once the
       # project application is approved:
