@@ -62,8 +62,20 @@ function Start-LimitedTaskUiProcess {
     [void]$rootFolder.RegisterTaskDefinition($taskName, $definition, 6, $currentUser, $null, 3, $null)
     $registered = $true
     $task = $rootFolder.GetTask($taskName)
+    $runRequestedAt = Get-Date
     [void]$task.Run($null)
-    Start-Sleep -Milliseconds 600
+    # 等待任务实际开始运行（或已有新的运行时间）后再删除，避免负载高时任务尚未启动就被清理。
+    $startDeadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $startDeadline) {
+      Start-Sleep -Milliseconds 150
+      $taskStarted = $false
+      try {
+        $taskStarted = ([int]$task.State -eq 4) -or ([DateTime]$task.LastRunTime -ge $runRequestedAt.AddSeconds(-1))
+      }
+      catch { $taskStarted = $false }
+      if ($taskStarted) { break }
+    }
+    Start-Sleep -Milliseconds 300
     return $true
   }
   catch {

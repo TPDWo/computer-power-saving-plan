@@ -285,11 +285,17 @@ else {
 $accentBrush = '#FF0078D4'
 $dwm = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\DWM' -ErrorAction SilentlyContinue
 if ($null -ne $dwm -and $null -ne $dwm.AccentColor) {
-  $accentValue = [uint32]$dwm.AccentColor
-  $r = $accentValue -band 0xFF
-  $g = ($accentValue -shr 8) -band 0xFF
-  $b = ($accentValue -shr 16) -band 0xFF
-  $accentBrush = '#FF{0:X2}{1:X2}{2:X2}' -f $r, $g, $b
+  try {
+    # REG_DWORD 在 PowerShell 中为有符号 Int32，Alpha=0xFF 时为负数，不能直接转 uint32。
+    $accentValue = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$dwm.AccentColor), 0)
+    $r = $accentValue -band 0xFF
+    $g = ($accentValue -shr 8) -band 0xFF
+    $b = ($accentValue -shr 16) -band 0xFF
+    $accentBrush = '#FF{0:X2}{1:X2}{2:X2}' -f $r, $g, $b
+  }
+  catch {
+    $accentBrush = '#FF0078D4'
+  }
 }
 $logoUri = ''
 if (Test-Path -LiteralPath $LogoPath) { $logoUri = ([System.Uri]$LogoPath).AbsoluteUri }

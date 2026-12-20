@@ -25,6 +25,7 @@ internal static class Program
         {
             bool hasOn = false;
             bool hasOff = false;
+            bool hasProtocolUri = false;
             for (int i = 0; i < args.Length; i++)
             {
                 string raw = args[i];
@@ -46,8 +47,14 @@ internal static class Program
                 {
                     return 2;
                 }
+                else
+                {
+                    hasProtocolUri = true;
+                }
             }
             if (hasOn && hasOff) { return 2; }
+            // 协议激活只允许打开界面，忽略 URI 中夹带的 -On / -Off，防止经协议注入 CLI 开关。
+            if (hasProtocolUri) { hasOn = false; hasOff = false; }
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             string powerShellExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
@@ -65,7 +72,7 @@ internal static class Program
             {
                 scriptPath = Path.Combine(baseDir, ControlUiScriptName);
                 arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File " +
-                    QuoteArgument(scriptPath) + " -ShowRequest -UiLaunchRequested";
+                    QuoteArgument(scriptPath) + " -ShowRequest";
                 waitForExit = false;
             }
             if (!File.Exists(scriptPath)) { return 3; }

@@ -693,8 +693,15 @@ function Set-OptionalPowerValue {
   )
   $failed = $false
   foreach ($command in @('/setacvalueindex', '/setdcvalueindex')) {
-    & powercfg $command $SchemeGuid SUB_PROCESSOR $SettingGuid $Value 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) { $failed = $true }
+    # Windows PowerShell 5.1 在 $ErrorActionPreference='Stop' 下，原生命令写 stderr 会抛出终止错误；
+    # 可选设置被系统拒绝只应记录警告，不能中断启动或运行。
+    try {
+      & powercfg $command $SchemeGuid SUB_PROCESSOR $SettingGuid $Value 2>$null | Out-Null
+      if ($LASTEXITCODE -ne 0) { $failed = $true }
+    }
+    catch {
+      $failed = $true
+    }
   }
   if ($failed -and -not $script:WarnedSettings.ContainsKey($Label)) {
     $script:WarnedSettings[$Label] = $true
@@ -1058,7 +1065,7 @@ function Wait-ElevatedDisableResult {
 }
 
 function Enable-PowerSaving {
-  Initialize-Files
+  [void](Initialize-Files)
   if (-not (Test-PowerSavingPlanProcessElevated)) {
     Invoke-SelfElevation -Mode 'On'
     $state = Wait-ElevatedEnableResult
@@ -1140,7 +1147,7 @@ function Enable-PowerSaving {
 }
 
 function Disable-PowerSaving {
-  Initialize-Files
+  [void](Initialize-Files)
   if (-not (Test-PowerSavingPlanProcessElevated)) {
     Invoke-SelfElevation -Mode 'Off'
     Wait-ElevatedDisableResult
@@ -1241,7 +1248,7 @@ function Disable-PowerSaving {
 
 function Start-Worker {
   if (-not (Test-PowerSavingPlanProcessElevated)) { throw '后台worker需要管理员权限。' }
-  Initialize-Files
+  [void](Initialize-Files)
   $workerLock = Enter-NamedMutex -Name $WorkerMutexName -TimeoutSeconds 0
   if ($null -eq $workerLock) {
     Write-Log '已有后台worker运行，忽略重复启动请求。'

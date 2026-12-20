@@ -173,7 +173,7 @@ Write-Output ('安装包构建完成：' + $installerPath)
 $hashLines = New-Object System.Collections.Generic.List[string]
 foreach ($artifact in @($portableZipPath, $installerPath)) {
   $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
-  $relative = $artifact.Substring($distRoot.Length).TrimStart('\').Replace('\', '/')
+  $relative = [System.IO.Path]::GetFileName($artifact)
   [void]$hashLines.Add($hash + '  ' + $relative)
 }
 $sumsPath = Join-Path $distRoot 'SHA256SUMS.txt'

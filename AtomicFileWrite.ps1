@@ -17,7 +17,16 @@ function Write-AtomicTextFile {
   $backupPath = $tempPath + '.bak'
   try {
     $encoding = New-Object System.Text.UTF8Encoding($true)
-    [System.IO.File]::WriteAllText($tempPath, $Content, $encoding)
+    # 写入后强制刷盘再替换，避免断电时目标被替换为空文件或残缺文件。
+    $payload = $encoding.GetPreamble() + $encoding.GetBytes($Content)
+    $tempStream = New-Object System.IO.FileStream($tempPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+      $tempStream.Write($payload, 0, $payload.Length)
+      $tempStream.Flush($true)
+    }
+    finally {
+      $tempStream.Dispose()
+    }
     $lastError = $null
     $maxAttempts = 8
     for ($attempt = 0; $attempt -lt $maxAttempts; $attempt++) {

@@ -45,8 +45,8 @@ try {
   & (Join-Path $projectRoot 'build\BuildLauncher.ps1') -OutputPath $exePath | Out-Null
   Assert-True (Test-Path -LiteralPath $exePath) '启动器编译输出存在'
   $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
-  Assert-Equal ([string]$versionInfo.FileVersion) '1.0.1.0' '启动器文件版本为 1.0.1.0'
-  Assert-Equal ([string]$versionInfo.ProductVersion) '1.0.1' '启动器产品版本为 1.0.1'
+  Assert-Equal ([string]$versionInfo.FileVersion) '1.0.2.0' '启动器文件版本为 1.0.2.0'
+  Assert-Equal ([string]$versionInfo.ProductVersion) '1.0.2' '启动器产品版本为 1.0.2'
   Assert-Equal ([string]$versionInfo.ProductName) 'PowerSavingPlan' '启动器产品名为 PowerSavingPlan'
 
   $outputPath = Join-Path $tempRoot 'launcher-output.txt'
@@ -83,14 +83,14 @@ exit 0
   Assert-True ($textOff.Contains('Mode=Worker;On=False;Off=True')) '-Off 传递关闭参数'
   Assert-Equal $procOff.ExitCode 7 '-Off 返回底层脚本退出码'
 
-  # 3. 无参数打开界面：传递 -ShowRequest -UiLaunchRequested
+  # 3. 无参数打开界面：传递 -ShowRequest，不传 -UiLaunchRequested（以管理员运行时由界面脚本降权重启）
   if (Test-Path -LiteralPath $outputPath) { Remove-Item -LiteralPath $outputPath -Force }
   $procUi = Start-Process -FilePath $exePath -PassThru -WindowStyle Hidden
   [void]$procUi.WaitForExit(5000)
   Assert-Equal $procUi.ExitCode 0 '无参数启动返回 0'
   Assert-True (Wait-OutputFile -Path $outputPath) '无参数启动触发同目录界面脚本'
   $textUi = if (Test-Path -LiteralPath $outputPath) { [System.IO.File]::ReadAllText($outputPath) } else { '' }
-  Assert-True ($textUi.Contains('Mode=UI;ShowRequest=True;UiLaunchRequested=True')) '无参数启动传递界面参数'
+  Assert-True ($textUi.Contains('Mode=UI;ShowRequest=True;UiLaunchRequested=False')) '无参数启动传递界面参数且不跳过降权检查'
 
   # 4. 新协议 URI 作为界面请求处理
   foreach ($uri in @('powersavingplan://adjust')) {
@@ -102,6 +102,14 @@ exit 0
     $textUri = if (Test-Path -LiteralPath $outputPath) { [System.IO.File]::ReadAllText($outputPath) } else { '' }
     Assert-True ($textUri.Contains('Mode=UI')) ('协议 URI 打开界面而非 CLI：' + $uri)
   }
+
+  # 4b. URI 中夹带 -On / -Off 时仍只打开界面，不触发 CLI
+  if (Test-Path -LiteralPath $outputPath) { Remove-Item -LiteralPath $outputPath -Force }
+  $procInject = Start-Process -FilePath $exePath -ArgumentList '"powersavingplan://adjust" -Off' -PassThru -WindowStyle Hidden
+  [void]$procInject.WaitForExit(5000)
+  Assert-True (Wait-OutputFile -Path $outputPath) '协议 URI 夹带 -Off 时仍触发界面脚本'
+  $textInject = if (Test-Path -LiteralPath $outputPath) { [System.IO.File]::ReadAllText($outputPath) } else { '' }
+  Assert-True ($textInject.Contains('Mode=UI') -and -not $textInject.Contains('Mode=Worker')) '协议 URI 夹带 -Off 不会触发 CLI'
 
   # 5. 非法参数组合返回 2 且不启动脚本
   if (Test-Path -LiteralPath $outputPath) { Remove-Item -LiteralPath $outputPath -Force }
@@ -125,7 +133,7 @@ exit 0
   $sourceText = [System.IO.File]::ReadAllText((Join-Path $projectRoot 'launcher\PowerSavingPlan.cs'), [System.Text.Encoding]::UTF8)
   Assert-True ($sourceText -notmatch '(?i)doubao|豆包') '启动器源码不含旧品牌痕迹'
   Assert-True ($sourceText.Contains('PowerSavingWorker.ps1') -and $sourceText.Contains('PowerControlUi.ps1')) '启动器调用新英文脚本'
-  Assert-True ($sourceText.Contains('1.0.1.0') -and $sourceText.Contains('1.0.1')) '启动器声明 1.0.1.0 版本信息'
+  Assert-True ($sourceText.Contains('1.0.2.0') -and $sourceText.Contains('1.0.2')) '启动器声明 1.0.2.0 版本信息'
   Assert-True ($sourceText.Contains('-On') -and $sourceText.Contains('-Off')) '启动器实现显式 -On / -Off 参数'
 
   # 8. BuildLauncher.ps1 支持 -Version 注入自定义版本号（含预发布后缀）

@@ -44,9 +44,6 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加快捷方式："; Flags: unchecked
 
-[InstallDelete]
-Type: filesandordirs; Name: "{app}\*"
-
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -60,8 +57,17 @@ var
   ImportBrowseButton: TNewButton;
 
 function QuoteArg(const Value: String): String;
+var
+  Clean: String;
+  TrailingBackslashes: Integer;
 begin
-  Result := '"' + Value + '"';
+  // 路径不允许包含双引号；末尾反斜杠必须翻倍，否则会转义结尾引号并吞掉后续参数。
+  Clean := Value;
+  StringChangeEx(Clean, '"', '', True);
+  TrailingBackslashes := 0;
+  while (Length(Clean) - TrailingBackslashes > 0) and (Clean[Length(Clean) - TrailingBackslashes] = '\') do
+    TrailingBackslashes := TrailingBackslashes + 1;
+  Result := '"' + Clean + StringOfChar('\', TrailingBackslashes) + '"';
 end;
 
 procedure ImportBrowseClick(Sender: TObject);
