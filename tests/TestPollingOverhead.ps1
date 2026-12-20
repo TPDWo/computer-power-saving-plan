@@ -175,6 +175,17 @@ try {
       Remove-Item -Path Function:\powercfg -Force -ErrorAction SilentlyContinue
     }
   }
+
+  # 5. CSV 批量写入函数一次写入表头与多行采样
+  $batchRows = @(
+    (Format-SensorSampleCsvRow -Reading $statusReading -AverageWatts 12.3 -RecentSamples 6 -TargetWatts 15.5 -CapWatts 18.0 -CurrentMax 45),
+    (Format-SensorSampleCsvRow -Reading $statusReading -AverageWatts 12.1 -RecentSamples 6 -TargetWatts 15.5 -CapWatts 18.0 -CurrentMax 45)
+  )
+  $batchOk = Write-SensorSampleCsvLines -LogDir $LogDir -Rows $batchRows
+  Assert-True $batchOk 'CSV 批量写入应成功'
+  $csvPath = Join-Path $LogDir 'sensor-samples.csv'
+  $csvLines = @(Get-Content -LiteralPath $csvPath -Encoding UTF8)
+  Assert-Equal $csvLines.Count 3 'CSV 批量写入应包含 1 行表头和 2 行数据'
 }
 finally {
   Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue

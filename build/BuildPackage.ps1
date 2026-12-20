@@ -7,7 +7,7 @@
 
 [CmdletBinding()]
 param(
-  [string]$Version = '1.0.1',
+  [string]$Version = '1.0.2',
   [string]$IsccPath = '',
   [switch]$SkipStage
 )
@@ -26,9 +26,11 @@ $portableStageDir = Join-Path $portableTempRoot $portableFolderName
 $portableZipPath = Join-Path $portableOutputDir ('PowerSavingPlan-Portable-' + $Version + '.zip')
 $installerPath = Join-Path $installerOutputDir ('PowerSavingPlan-Setup-' + $Version + '.exe')
 
-if ($Version -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
+if ($Version -notmatch '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-[0-9A-Za-z.-]+)?$') {
   throw ('版本号格式无效：' + $Version)
 }
+$versionPart4 = if ([string]::IsNullOrEmpty($Matches[4])) { '0' } else { $Matches[4] }
+$numericVersion = '{0}.{1}.{2}.{3}' -f $Matches[1], $Matches[2], $Matches[3], $versionPart4
 
 $runtimeFiles = @(
   'PathConfig.ps1',
@@ -66,7 +68,7 @@ if (-not $SkipStage) {
   }
   [void][System.IO.Directory]::CreateDirectory($stageDir)
 
-  & (Join-Path $PSScriptRoot 'BuildLauncher.ps1') -OutputPath (Join-Path $stageDir 'PowerSavingPlan.exe') | Out-Null
+  & (Join-Path $PSScriptRoot 'BuildLauncher.ps1') -OutputPath (Join-Path $stageDir 'PowerSavingPlan.exe') -Version $Version | Out-Null
 
   foreach ($name in ($runtimeFiles + $documentationFiles)) {
     $source = Join-Path $projectRoot $name
@@ -155,6 +157,7 @@ if ([string]::IsNullOrWhiteSpace($IsccPath) -or -not [System.IO.File]::Exists($I
 $issPath = Join-Path $PSScriptRoot 'PowerSavingPlan.iss'
 $isccArguments = @(
   ('/DAppVersion=' + $Version),
+  ('/DAppNumericVersion=' + $numericVersion),
   ('/DSourceDir=' + $stageDir),
   ('/DOutputDir=' + $installerOutputDir),
   $issPath

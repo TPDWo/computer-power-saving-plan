@@ -347,6 +347,18 @@ function ConvertTo-PowerSettingsUtcDateTime {
   return $null
 }
 
+function Test-PowerSettingsAccessDeniedException {
+  param([AllowNull()][object]$Exception)
+  $cur = $Exception
+  while ($null -ne $cur) {
+    if ($cur -is [System.ComponentModel.Win32Exception] -or $cur -is [System.UnauthorizedAccessException]) {
+      return $true
+    }
+    $cur = $cur.InnerException
+  }
+  return $false
+}
+
 function Test-PowerSettingsWorkerAlive {
   param(
     [AllowNull()][object]$State,
@@ -362,21 +374,25 @@ function Test-PowerSettingsWorkerAlive {
   if ([string]::IsNullOrWhiteSpace([string]$instanceRaw) -or [string]::IsNullOrWhiteSpace([string]$startRaw)) { return $false }
   $workerPid = 0
   if (-not [int]::TryParse([string]$pidRaw, [ref]$workerPid) -or $workerPid -le 0) { return $false }
-  $process = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
-  if ($null -eq $process -or [string]$process.ProcessName -notin @('powershell', 'pwsh')) { return $false }
-  try {
-    $recordedStart = ConvertTo-PowerSettingsUtcDateTime -Value $startRaw
-    if ($null -eq $recordedStart) { return $false }
-    $actualStart = $process.StartTime.ToUniversalTime()
-    if ([math]::Abs(($actualStart - $recordedStart).TotalSeconds) -gt 2.0) { return $false }
-  }
-  catch {
-    return $false
-  }
+  $recordedStart = ConvertTo-PowerSettingsUtcDateTime -Value $startRaw
+  if ($null -eq $recordedStart) { return $false }
   $heartbeat = ConvertTo-PowerSettingsUtcDateTime -Value $heartbeatRaw
   if ($null -eq $heartbeat) { return $false }
   $ageSeconds = ($NowUtc.ToUniversalTime() - $heartbeat).TotalSeconds
-  return ($ageSeconds -ge -5 -and $ageSeconds -le $HeartbeatTimeoutSeconds)
+  if ($ageSeconds -lt -5 -or $ageSeconds -gt $HeartbeatTimeoutSeconds) { return $false }
+  $process = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
+  if ($null -eq $process -or [string]$process.ProcessName -notin @('powershell', 'pwsh')) { return $false }
+  try {
+    $rawStart = if ($null -ne $process.PSObject.Methods['get_StartTime']) { $process.get_StartTime() } else { $process.StartTime }
+    $actualStart = ([DateTime]$rawStart).ToUniversalTime()
+    if ([math]::Abs(($actualStart - $recordedStart).TotalSeconds) -gt 2.0) { return $false }
+  }
+  catch {
+    # 普通权限进程读取提权 worker 的 StartTime 会触发 Access Denied（Win32Exception / UnauthorizedAccessException）；
+    # 在身份字段完整、心跳新鲜且 PID 属于 PowerShell 进程时，按跨权限存活放行，避免误判“未运行”。
+    if (-not (Test-PowerSettingsAccessDeniedException -Exception $_.Exception)) { return $false }
+  }
+  return $true
 }
 
 function Request-PowerSavingWorkerStop {
@@ -399,8 +415,7 @@ function Request-PowerSavingWorkerStop {
   if ($null -eq $state) { return $false }
   $alive = Test-PowerSettingsWorkerAlive -State $state -NowUtc $NowUtc
   if (-not $alive) {
-    # 托盘宿主以普通权限运行时，读取提权 worker 的进程启动时间可能失败而误判未存活；
-    # 此时若状态文件身份字段完整、心跳在 30 秒内且 PID 仍是对应的 PowerShell 进程，则允许写入停止请求。
+    # 兼容启动时间无法校验但身份字段完整、心跳在 30 秒内且 PID 仍是 PowerShell 进程的场景。
     $heartbeatRaw = Get-PowerSettingsPropertyValue -Object $state -Name 'HeartbeatUtc'
     $instanceRaw = Get-PowerSettingsPropertyValue -Object $state -Name 'WorkerInstanceId'
     $startRaw = Get-PowerSettingsPropertyValue -Object $state -Name 'WorkerStartTimeUtc'

@@ -141,15 +141,26 @@ function Get-PowerSavingShortcutSnapshot {
   if ([string]::IsNullOrWhiteSpace($ShortcutPath) -or -not [System.IO.File]::Exists($ShortcutPath)) {
     return [pscustomobject]@{ Exists = $false; TargetPath = ''; Arguments = ''; WorkingDirectory = ''; IconLocation = ''; Description = '' }
   }
-  $shell = New-Object -ComObject WScript.Shell
-  $shortcut = $shell.CreateShortcut($ShortcutPath)
-  return [pscustomobject]@{
-    Exists = $true
-    TargetPath = [string]$shortcut.TargetPath
-    Arguments = [string]$shortcut.Arguments
-    WorkingDirectory = [string]$shortcut.WorkingDirectory
-    IconLocation = [string]$shortcut.IconLocation
-    Description = [string]$shortcut.Description
+  $shell = $null
+  $shortcut = $null
+  try {
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($ShortcutPath)
+    return [pscustomobject]@{
+      Exists = $true
+      TargetPath = [string]$shortcut.TargetPath
+      Arguments = [string]$shortcut.Arguments
+      WorkingDirectory = [string]$shortcut.WorkingDirectory
+      IconLocation = [string]$shortcut.IconLocation
+      Description = [string]$shortcut.Description
+    }
+  }
+  finally {
+    foreach ($comObj in @($shortcut, $shell)) {
+      if ($null -ne $comObj) {
+        try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($comObj) } catch { }
+      }
+    }
   }
 }
 
@@ -193,15 +204,26 @@ function Set-PowerSavingShortcut {
     return [pscustomobject]@{ Path = $ShortcutPath; Action = 'Unchanged'; PreviousArguments = $old.Arguments; Arguments = $spec.Arguments }
   }
 
-  $shell = New-Object -ComObject WScript.Shell
-  $shortcut = $shell.CreateShortcut($ShortcutPath)
-  $shortcut.TargetPath = $spec.TargetPath
-  $shortcut.Arguments = $spec.Arguments
-  $shortcut.WorkingDirectory = $spec.WorkingDirectory
-  $shortcut.IconLocation = $spec.IconLocation
-  $shortcut.Description = $spec.Description
-  $shortcut.WindowStyle = $spec.WindowStyle
-  $shortcut.Save()
+  $shell = $null
+  $shortcut = $null
+  try {
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($ShortcutPath)
+    $shortcut.TargetPath = $spec.TargetPath
+    $shortcut.Arguments = $spec.Arguments
+    $shortcut.WorkingDirectory = $spec.WorkingDirectory
+    $shortcut.IconLocation = $spec.IconLocation
+    $shortcut.Description = $spec.Description
+    $shortcut.WindowStyle = $spec.WindowStyle
+    $shortcut.Save()
+  }
+  finally {
+    foreach ($comObj in @($shortcut, $shell)) {
+      if ($null -ne $comObj) {
+        try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($comObj) } catch { }
+      }
+    }
+  }
 
   $written = Get-PowerSavingShortcutSnapshot -ShortcutPath $ShortcutPath
   if (-not (Test-PowerSavingShortcutMatchesSpec -Snapshot $written -Spec $spec)) {

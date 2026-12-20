@@ -48,6 +48,7 @@ function Set-CimResponse {
 }
 
 function Reset-SensorMocks {
+  Reset-BatteryFullCapacityCache
   $script:CimResponses = @{}
   Set-CimResponse 'Win32_PerfFormattedData_PerfOS_Processor' @([pscustomobject]@{ Name = '_Total'; PercentProcessorTime = 10 })
   Set-CimResponse 'Win32_Processor' @([pscustomobject]@{ LoadPercentage = 10 })
@@ -86,7 +87,7 @@ function Add-FullCapacityMock {
 
 function Get-CimInstance {
   [CmdletBinding()]
-  param([string]$Namespace = '', [string]$ClassName = '')
+  param([string]$Namespace = '', [string]$ClassName = '', [string]$Filter = '')
   $entry = $script:CimResponses[$ClassName]
   if ($null -eq $entry) { return @() }
   if ($entry.Throw) { throw $entry.Message }

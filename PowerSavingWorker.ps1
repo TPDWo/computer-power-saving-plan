@@ -98,6 +98,18 @@ function Copy-ControlSettings {
   }
 }
 
+$script:CachedSettingsPath = ''
+$script:CachedSettingsWriteTicks = [long]-1
+$script:CachedSettingsLength = [long]-1
+$script:CachedControlSettings = $null
+
+function Reset-ControlSettingsCache {
+  $script:CachedSettingsPath = ''
+  $script:CachedSettingsWriteTicks = [long]-1
+  $script:CachedSettingsLength = [long]-1
+  $script:CachedControlSettings = $null
+}
+
 function Read-ControlSettings {
   $defaultSettings = [pscustomobject]@{
     MaximumTargetWatts = [double]$script:WattsDefault
@@ -110,8 +122,36 @@ function Read-ControlSettings {
     $fallback = Copy-ControlSettings -Settings $script:LastValidControlSettings
   }
 
+  $fileStampTicks = [long]-1
+  $fileStampLength = [long]-1
+  try {
+    if ([System.IO.File]::Exists($SettingsPath)) {
+      $fileInfo = [System.IO.FileInfo]::new($SettingsPath)
+      $fileStampTicks = $fileInfo.LastWriteTimeUtc.Ticks
+      $fileStampLength = $fileInfo.Length
+      $fileAgeSeconds = ([DateTime]::UtcNow - $fileInfo.LastWriteTimeUtc).TotalSeconds
+      if ($null -ne $script:CachedControlSettings -and
+          $script:CachedSettingsPath -eq $SettingsPath -and
+          $script:CachedSettingsWriteTicks -eq $fileStampTicks -and
+          $script:CachedSettingsLength -eq $fileStampLength -and
+          $fileAgeSeconds -ge 2.0) {
+        return [pscustomobject]@{
+          MaximumTargetWatts = [double]$script:CachedControlSettings.MaximumTargetWatts
+          AutoAdjust = [bool]$script:CachedControlSettings.AutoAdjust
+          SchemaVersion = [int]$script:CachedControlSettings.SchemaVersion
+          Revision = [int]$script:CachedControlSettings.Revision
+          ReadSucceeded = $true
+          ErrorMessage = ''
+          ErrorRevision = 0
+        }
+      }
+    }
+  }
+  catch { }
+
   $parsed = Read-PowerSettingsFile -Path $SettingsPath
   if (-not $parsed.FileExists) {
+    Reset-ControlSettingsCache
     $missingMessage = '功耗设置文件不存在，继续使用当前有效设置。'
     if ($script:LastSettingsError -ne $missingMessage) {
       Write-Log $missingMessage
@@ -132,6 +172,7 @@ function Read-ControlSettings {
   }
 
   if (-not $parsed.Success) {
+    Reset-ControlSettingsCache
     $errorMessage = '功耗设置读取失败，继续使用上次有效设置：' + $parsed.ErrorMessage
     if ($script:LastSettingsError -ne $errorMessage) {
       Write-Log $errorMessage
@@ -155,6 +196,12 @@ function Read-ControlSettings {
     Revision = [int]$parsed.Revision
   }
   $script:LastValidControlSettings = Copy-ControlSettings -Settings $validSettings
+  if ($fileStampTicks -ge 0 -and $fileStampLength -ge 0) {
+    $script:CachedSettingsPath = $SettingsPath
+    $script:CachedSettingsWriteTicks = $fileStampTicks
+    $script:CachedSettingsLength = $fileStampLength
+    $script:CachedControlSettings = Copy-ControlSettings -Settings $validSettings
+  }
   if (-not [string]::IsNullOrEmpty($script:LastSettingsError)) {
     Write-Log '功耗设置已恢复有效。'
     $script:LastSettingsError = ''
@@ -263,7 +310,7 @@ function Wait-WorkerInterval {
     if (Test-Path -LiteralPath $StopPath) { return }
     $remainingMs = ($deadline - (Get-Date)).TotalMilliseconds
     if ($remainingMs -le 0) { return }
-    $sleepMs = [int][math]::Min(200.0, $remainingMs)
+    $sleepMs = [int][math]::Min(500.0, $remainingMs)
     if ($sleepMs -gt 0) { Start-Sleep -Milliseconds $sleepMs }
   }
 }
@@ -580,9 +627,18 @@ function Get-WorkerHealth {
 
   $process = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
   if ($null -eq $process) { return 'Stopped' }
-  if ($process.ProcessName -notmatch '^powershell') { return 'Stopped' }
-  $actualStart = Get-WorkerProcessStartUtc -Process $process
-  if ($null -eq $actualStart) { return 'Stopped' }
+  if ([string]$process.ProcessName -notin @('powershell', 'pwsh')) { return 'Stopped' }
+
+  $actualStart = $null
+  $startAccessDenied = $false
+  try {
+    $rawStart = if ($null -ne $process.PSObject.Methods['get_StartTime']) { $process.get_StartTime() } else { $process.StartTime }
+    $actualStart = ([DateTime]$rawStart).ToUniversalTime()
+  }
+  catch {
+    $startAccessDenied = Test-PowerSettingsAccessDeniedException -Exception $_.Exception
+    if (-not $startAccessDenied) { return 'Stopped' }
+  }
 
   $identityVerified = $false
   $isLegacy = $false
@@ -592,10 +648,14 @@ function Get-WorkerHealth {
     if (-not ($hasInstance -and $hasStart)) { return 'Stopped' }
     $recordedStart = ConvertTo-UtcDateTime ([string]$State.WorkerStartTimeUtc)
     if ($null -eq $recordedStart) { return 'Stopped' }
-    if ([math]::Abs(($actualStart - $recordedStart).TotalSeconds) -gt 2.0) { return 'Stopped' }
+    if (-not $startAccessDenied) {
+      if ($null -eq $actualStart) { return 'Stopped' }
+      if ([math]::Abs(($actualStart - $recordedStart).TotalSeconds) -gt 2.0) { return 'Stopped' }
+    }
     $identityVerified = $true
   }
   else {
+    if ($startAccessDenied -or $null -eq $actualStart) { return 'Stopped' }
     if ($propNames -contains 'StartedAt') {
       $legacyStart = ConvertTo-UtcDateTime ([string]$State.StartedAt)
       if ($null -ne $legacyStart) {
@@ -614,7 +674,7 @@ function Get-WorkerHealth {
   $heartbeat = ConvertTo-UtcDateTime ([string]$State.HeartbeatUtc)
   if ($null -eq $heartbeat) { return 'RunningStale' }
   $age = ([DateTime]::UtcNow - $heartbeat).TotalSeconds
-  if ($age -gt $WorkerHeartbeatTimeoutSeconds) { return 'RunningStale' }
+  if ($age -lt -5 -or $age -gt $WorkerHeartbeatTimeoutSeconds) { return 'RunningStale' }
   return 'RunningHealthy'
 }
 
@@ -968,7 +1028,7 @@ function Invoke-SelfElevation {
   $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -$Mode"
   # 不等待提权进程：管理员进程会常驻后台 worker，等待它退出会导致命令行调用一直阻塞。
   try {
-    Start-Process -FilePath $PowerShellExe -Verb RunAs -ArgumentList $arguments | Out-Null
+    Start-Process -FilePath $PowerShellExe -Verb RunAs -WindowStyle Hidden -ArgumentList $arguments | Out-Null
   }
   catch {
     $action = if ($Mode -eq 'On') { '开启' } else { '关闭' }
@@ -1332,6 +1392,8 @@ function Start-Worker {
     }
 
   $recent = New-Object 'System.Collections.Generic.List[double]'
+  $csvRowBuffer = New-Object 'System.Collections.Generic.List[string]'
+  $csvFlushBatchSize = 6
   $lastAdjust = Get-Date
   $lastStatus = [DateTime]::MinValue
   $lastSchemeCheckUtc = [DateTime]::UtcNow
@@ -1350,6 +1412,9 @@ function Start-Worker {
   try {
     while ($true) {
       if (Test-Path -LiteralPath $StopPath) {
+        if ($csvRowBuffer.Count -gt 0) {
+          try { [void](Write-SensorSampleCsvLines -LogDir $LogDir -Rows $csvRowBuffer.ToArray()); $csvRowBuffer.Clear() } catch { }
+        }
         try {
           Restore-PowerSaving -Reason '收到停止请求'
           try { Write-Log '后台worker已响应停止请求并退出。' } catch { }
@@ -1559,13 +1624,19 @@ function Start-Worker {
 
       $adjustDue = ($quality -eq 'Normal' -and $recent.Count -ge 6 -and (($now - $lastAdjust).TotalSeconds -ge $AdjustSeconds))
       $statusDue = ((($now - $lastStatus).TotalSeconds -ge $StatusRefreshSeconds))
+      $recentAverage = $null
+      if ($recent.Count -gt 0) {
+        $recentSum = 0.0
+        foreach ($sampleWatts in $recent) { $recentSum += $sampleWatts }
+        $recentAverage = $recentSum / $recent.Count
+      }
 
       if ($configUpdate.ControlChanged -or $qualityChanged) {
         $state.TargetWatts = [double]$target
       }
 
       if ($adjustDue) {
-        $average = ($recent | Measure-Object -Average).Average
+        $average = [double]$recentAverage
         $oldMax = [int]$state.CurrentMax
         $chargeValue = if ($null -ne $chargeArg) { [double]$chargeArg } else { 0.0 }
         $loadValue = $loadArg
@@ -1620,25 +1691,33 @@ function Start-Worker {
       $state.StartupCapReused = [bool]$algorithmState.StartupCapReused
 
       if ($statusDue) {
-        $statusAverage = 0.0
+        $statusAverage = if ($null -ne $recentAverage) { [double]$recentAverage } else { 0.0 }
         $statusSamples = $recent.Count
-        if ($statusSamples -gt 0) { $statusAverage = ($recent | Measure-Object -Average).Average }
         Write-RunningStatus -Reading $reading -AverageWatts $statusAverage -TargetWatts ([double]$target) -Cap $cap -AutoAdjust $autoAdjust -CurrentMax ([int]$state.CurrentMax) -RecentSamples $statusSamples -BasePowerExceedsLimit ([bool]$state.BasePowerExceedsLimit) | Out-Null
         $lastStatus = $now
       }
 
-      $csvAverage = $null
-      if ($recent.Count -gt 0) { $csvAverage = ($recent | Measure-Object -Average).Average }
-      $csvWritten = Write-SensorSampleCsv -LogDir $LogDir -Reading $reading -AverageWatts $csvAverage -RecentSamples $recent.Count -TargetWatts ([double]$target) -CapWatts $cap -CurrentMax ([int]$state.CurrentMax)
-      if (-not $csvWritten) {
-        if (-not $sampleLogFailureLogged) {
-          try { Write-Log '采样记录 CSV 写入失败，将自动重试；不影响省电控制。' } catch { }
-          $sampleLogFailureLogged = $true
-        }
+      try {
+        $csvRow = Format-SensorSampleCsvRow -Reading $reading -AverageWatts $recentAverage -RecentSamples $recent.Count -TargetWatts ([double]$target) -CapWatts $cap -CurrentMax ([int]$state.CurrentMax)
+        $csvRowBuffer.Add($csvRow)
       }
-      elseif ($sampleLogFailureLogged) {
-        try { Write-Log '采样记录 CSV 已恢复写入。' } catch { }
-        $sampleLogFailureLogged = $false
+      catch { }
+      if ($csvRowBuffer.Count -ge $csvFlushBatchSize -or $adjustDue -or $qualityChanged -or $configUpdate.ControlChanged) {
+        $csvWritten = Write-SensorSampleCsvLines -LogDir $LogDir -Rows $csvRowBuffer.ToArray()
+        if ($csvWritten) {
+          $csvRowBuffer.Clear()
+          if ($sampleLogFailureLogged) {
+            try { Write-Log '采样记录 CSV 已恢复写入。' } catch { }
+            $sampleLogFailureLogged = $false
+          }
+        }
+        else {
+          if ($csvRowBuffer.Count -gt 60) { $csvRowBuffer.RemoveRange(0, $csvRowBuffer.Count - 60) }
+          if (-not $sampleLogFailureLogged) {
+            try { Write-Log '采样记录 CSV 写入失败，将自动重试；不影响省电控制。' } catch { }
+            $sampleLogFailureLogged = $true
+          }
+        }
       }
 
       $persist = Save-WorkerStateWhenNeeded -State $state -LastSignature $lastStateSignature -LastWriteUtc $lastStateWriteUtc -NowUtc ([DateTime]::UtcNow) -HeartbeatIntervalSeconds $HeartbeatWriteSeconds
@@ -1659,6 +1738,9 @@ function Start-Worker {
     }
   }
   finally {
+    if ($csvRowBuffer.Count -gt 0) {
+      try { [void](Write-SensorSampleCsvLines -LogDir $LogDir -Rows $csvRowBuffer.ToArray()); $csvRowBuffer.Clear() } catch { }
+    }
     Remove-Item -LiteralPath $StopPath -Force -ErrorAction SilentlyContinue
   }
   }

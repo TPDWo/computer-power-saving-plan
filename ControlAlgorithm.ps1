@@ -37,13 +37,21 @@ function Get-NeutralTargetWatts {
 function ConvertTo-ControlUtcTime {
   param([AllowNull()][object]$Value)
   if ($null -eq $Value) { return $null }
+  if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime }
   if ($Value -is [DateTime]) {
-    return ([DateTime]$Value).ToUniversalTime()
+    $dateValue = [DateTime]$Value
+    if ($dateValue.Kind -eq [DateTimeKind]::Unspecified) {
+      return [DateTime]::SpecifyKind($dateValue, [DateTimeKind]::Utc)
+    }
+    return $dateValue.ToUniversalTime()
   }
   $text = [string]$Value
   if ([string]::IsNullOrWhiteSpace($text)) { return $null }
   $parsed = [DateTime]::MinValue
   if ([DateTime]::TryParse($text, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+    if ($parsed.Kind -eq [DateTimeKind]::Unspecified) {
+      return [DateTime]::SpecifyKind($parsed, [DateTimeKind]::Utc)
+    }
     return $parsed.ToUniversalTime()
   }
   if ([DateTime]::TryParse($text, [System.Globalization.CultureInfo]::CurrentCulture, [System.Globalization.DateTimeStyles]::AssumeLocal, [ref]$parsed)) {

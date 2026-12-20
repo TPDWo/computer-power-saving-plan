@@ -27,6 +27,9 @@ function Start-LimitedTaskUiProcess {
   }
   $service = $null
   $rootFolder = $null
+  $definition = $null
+  $action = $null
+  $task = $null
   $taskName = $TaskNamePrefix + '-' + [guid]::NewGuid().ToString('N')
   $registered = $false
 
@@ -69,6 +72,11 @@ function Start-LimitedTaskUiProcess {
   finally {
     if ($registered -and $null -ne $rootFolder) {
       try { $rootFolder.DeleteTask($taskName, 0) } catch { }
+    }
+    foreach ($comObj in @($task, $action, $definition, $rootFolder, $service)) {
+      if ($null -ne $comObj) {
+        try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($comObj) } catch { }
+      }
     }
   }
 }
@@ -115,14 +123,23 @@ function Start-UserUiProcess {
 # 旧版仅含 PID 的 ready 文件按 Legacy 读取，健康检查判为不健康以触发替换。
 
 function ConvertTo-TrayHostUtcDateTime {
-  param([object]$Value)
+  param([AllowNull()][object]$Value)
   if ($null -eq $Value) { return $null }
+  if (Get-Command -Name ConvertTo-PowerSettingsUtcDateTime -CommandType Function -ErrorAction SilentlyContinue) {
+    return (ConvertTo-PowerSettingsUtcDateTime -Value $Value)
+  }
   try {
-    if ($Value -is [DateTime]) { return ([DateTime]$Value).ToUniversalTime() }
+    if ($Value -is [DateTimeOffset]) { return $Value.UtcDateTime }
+    if ($Value -is [DateTime]) {
+      $dt = [DateTime]$Value
+      if ($dt.Kind -eq [DateTimeKind]::Unspecified) { return [DateTime]::SpecifyKind($dt, [DateTimeKind]::Utc) }
+      return $dt.ToUniversalTime()
+    }
     $text = [string]$Value
     if ([string]::IsNullOrWhiteSpace($text)) { return $null }
     $parsed = [DateTime]::MinValue
     if ([DateTime]::TryParse($text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+      if ($parsed.Kind -eq [DateTimeKind]::Unspecified) { return [DateTime]::SpecifyKind($parsed, [DateTimeKind]::Utc) }
       return $parsed.ToUniversalTime()
     }
   }
@@ -308,6 +325,7 @@ function Stop-StalePowerSavingTrayHost {
   )
   $stoppedPids = New-Object 'System.Collections.Generic.List[int]'
   $candidatePids = New-Object 'System.Collections.Generic.List[int]'
+  $verifiedOwnershipPids = New-Object 'System.Collections.Generic.HashSet[int]'
   $record = Read-TrayHostReadyRecord -Path $ReadyPath
   if ($null -ne $record -and $record.Pid -ne $PID -and -not $candidatePids.Contains([int]$record.Pid)) {
     $candidatePids.Add([int]$record.Pid)
@@ -316,17 +334,20 @@ function Stop-StalePowerSavingTrayHost {
     try {
       $fullScriptPath = [System.IO.Path]::GetFullPath($ScriptPath)
       $scriptName = [System.IO.Path]::GetFileName($fullScriptPath)
-      $allProcesses = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+      $allProcesses = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction Stop)
       foreach ($info in $allProcesses) {
         if ([int]$info.ProcessId -eq $PID) { continue }
-        if ([string]$info.Name -notin @('powershell.exe', 'pwsh.exe')) { continue }
         $commandLine = [string]$info.CommandLine
         if ([string]::IsNullOrWhiteSpace($commandLine)) { continue }
         if ($commandLine -notmatch '(?i)(^|\s)-TrayHost(\s|$)') { continue }
         $matchesScript = ($commandLine.IndexOf($fullScriptPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
           ($commandLine.IndexOf($scriptName, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
-        if ($matchesScript -and -not $candidatePids.Contains([int]$info.ProcessId)) {
-          $candidatePids.Add([int]$info.ProcessId)
+        if ($matchesScript) {
+          $matchedPid = [int]$info.ProcessId
+          [void]$verifiedOwnershipPids.Add($matchedPid)
+          if (-not $candidatePids.Contains($matchedPid)) {
+            $candidatePids.Add($matchedPid)
+          }
         }
       }
     }
@@ -347,7 +368,7 @@ function Stop-StalePowerSavingTrayHost {
       }
       catch { continue }
     }
-    if (-not (Test-PowerSavingTrayHostOwnership -ProcessId $candidatePid -ScriptPath $ScriptPath)) { continue }
+    if (-not $verifiedOwnershipPids.Contains($candidatePid) -and -not (Test-PowerSavingTrayHostOwnership -ProcessId $candidatePid -ScriptPath $ScriptPath)) { continue }
     try {
       Stop-Process -Id $candidatePid -Force -ErrorAction Stop
       $deadline = (Get-Date).AddSeconds(2)

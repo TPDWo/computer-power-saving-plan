@@ -4,7 +4,8 @@
 
 [CmdletBinding()]
 param(
-  [string]$OutputPath = ''
+  [string]$OutputPath = '',
+  [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,17 +36,50 @@ if ($null -eq $csc) { throw '找不到 .NET Framework 4 的 csc.exe，无法构�
 if ([System.IO.File]::Exists($OutputPath)) {
   Remove-Item -LiteralPath $OutputPath -Force
 }
-$compilerArguments = @(
-  '/nologo',
-  '/target:winexe',
-  '/optimize+',
-  '/codepage:65001',
-  ('/win32icon:' + $iconPath),
-  ('/out:' + $OutputPath),
-  $sourcePath
-)
-& $csc @compilerArguments
-if ($LASTEXITCODE -ne 0) { throw ('启动器编译失败，csc 退出码：' + $LASTEXITCODE) }
+
+$tempVersionFile = $null
+try {
+  $compilerArguments = New-Object 'System.Collections.Generic.List[string]'
+  foreach ($arg in @(
+    '/nologo',
+    '/target:winexe',
+    '/optimize+',
+    '/codepage:65001',
+    ('/win32icon:' + $iconPath),
+    ('/out:' + $OutputPath)
+  )) {
+    [void]$compilerArguments.Add($arg)
+  }
+
+  if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    if ($Version -notmatch '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-[0-9A-Za-z.-]+)?$') {
+      throw ('启动器版本号格式无效：' + $Version)
+    }
+    $part4 = if ([string]::IsNullOrEmpty($Matches[4])) { '0' } else { $Matches[4] }
+    $numericVersion = '{0}.{1}.{2}.{3}' -f $Matches[1], $Matches[2], $Matches[3], $part4
+    $escapedInfoVersion = $Version.Replace('\', '\\').Replace('"', '\"')
+    $tempVersionFile = Join-Path ([System.IO.Path]::GetTempPath()) ('PowerSavingPlan-Version-' + [guid]::NewGuid().ToString('N') + '.cs')
+    $versionSource = @(
+      'using System.Reflection;',
+      ("[assembly: AssemblyVersion(`"$numericVersion`")]"),
+      ("[assembly: AssemblyFileVersion(`"$numericVersion`")]"),
+      ("[assembly: AssemblyInformationalVersion(`"$escapedInfoVersion`")]")
+    ) -join "`r`n"
+    [System.IO.File]::WriteAllText($tempVersionFile, $versionSource, (New-Object System.Text.UTF8Encoding($false)))
+    [void]$compilerArguments.Add('/define:CUSTOM_VERSION')
+    [void]$compilerArguments.Add($tempVersionFile)
+  }
+
+  [void]$compilerArguments.Add($sourcePath)
+  & $csc @($compilerArguments.ToArray())
+  if ($LASTEXITCODE -ne 0) { throw ('启动器编译失败，csc 退出码：' + $LASTEXITCODE) }
+}
+finally {
+  if ($null -ne $tempVersionFile -and [System.IO.File]::Exists($tempVersionFile)) {
+    Remove-Item -LiteralPath $tempVersionFile -Force -ErrorAction SilentlyContinue
+  }
+}
+
 if (-not [System.IO.File]::Exists($OutputPath)) { throw ('启动器编译后未找到输出文件：' + $OutputPath) }
 Write-Output ('启动器构建完成：' + $OutputPath)
 Get-Item -LiteralPath $OutputPath | Select-Object FullName, Length

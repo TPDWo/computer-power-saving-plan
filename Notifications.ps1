@@ -87,8 +87,10 @@ function Get-PendingNotificationRequests {
     $files = @([System.IO.Directory]::GetFiles($QueueDir, '*.json') | Sort-Object)
     foreach ($file in $files) {
       $obj = $null
+      $rawText = Read-SharedTextFile -Path $file
+      if ($null -eq $rawText) { continue }
       try {
-        $obj = Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $obj = $rawText | ConvertFrom-Json -ErrorAction Stop
       }
       catch {
         try { [System.IO.File]::Delete($file) } catch { }

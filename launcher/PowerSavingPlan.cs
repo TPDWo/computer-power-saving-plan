@@ -8,9 +8,11 @@ using System.Text;
 [assembly: AssemblyDescription("PowerSavingPlan command-line launcher")]
 [assembly: AssemblyProduct("PowerSavingPlan")]
 [assembly: AssemblyCompany("PowerSavingPlan")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
-[assembly: AssemblyInformationalVersion("1.0.1")]
+#if !CUSTOM_VERSION
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyInformationalVersion("1.0.2")]
+#endif
 
 internal static class Program
 {
@@ -76,14 +78,16 @@ internal static class Program
             startInfo.UseShellExecute = false;
             startInfo.CreateNoWindow = true;
             startInfo.WindowStyle = ProcessWindowStyle.Hidden;
-            Process process = Process.Start(startInfo);
-            if (process == null) { return 5; }
-            if (waitForExit)
+            using (Process process = Process.Start(startInfo))
             {
-                process.WaitForExit();
-                return process.ExitCode;
+                if (process == null) { return 5; }
+                if (waitForExit)
+                {
+                    process.WaitForExit();
+                    return process.ExitCode;
+                }
+                return 0;
             }
-            return 0;
         }
         catch
         {

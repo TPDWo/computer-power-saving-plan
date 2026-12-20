@@ -1,5 +1,8 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "1.0.1"
+  #define AppVersion "1.0.2"
+#endif
+#ifndef AppNumericVersion
+  #define AppNumericVersion AppVersion + ".0"
 #endif
 #ifndef SourceDir
   #define SourceDir "stage\app"
@@ -14,8 +17,8 @@ AppName=PowerSavingPlan
 AppVersion={#AppVersion}
 AppVerName=PowerSavingPlan {#AppVersion}
 AppPublisher=PowerSavingPlan
-VersionInfoVersion={#AppVersion}.0
-VersionInfoProductVersion={#AppVersion}.0
+VersionInfoVersion={#AppNumericVersion}
+VersionInfoProductVersion={#AppNumericVersion}
 VersionInfoProductName=PowerSavingPlan
 VersionInfoDescription=PowerSavingPlan installer
 DefaultDirName={autopf}\PowerSavingPlan
@@ -142,7 +145,7 @@ begin
     QuoteArg(AppDir + '\Install.ps1');
   if WizardIsTaskSelected('desktopicon') then
     Params := Params + ' -DesktopShortcut';
-  if (not Exec(PowerShellExe, Params, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+  if (not ExecAsOriginalUser(PowerShellExe, Params, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
     SuppressibleMsgBox('快捷方式和协议注册未完成（退出码 ' + IntToStr(ResultCode) + '）。' + #13#10 +
       '可稍后以当前用户身份在程序目录运行 Repair.ps1：' + AppDir, mbError, MB_OK, IDOK);
 

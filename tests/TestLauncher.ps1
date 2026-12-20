@@ -127,6 +127,14 @@ exit 0
   Assert-True ($sourceText.Contains('PowerSavingWorker.ps1') -and $sourceText.Contains('PowerControlUi.ps1')) '启动器调用新英文脚本'
   Assert-True ($sourceText.Contains('1.0.1.0') -and $sourceText.Contains('1.0.1')) '启动器声明 1.0.1.0 版本信息'
   Assert-True ($sourceText.Contains('-On') -and $sourceText.Contains('-Off')) '启动器实现显式 -On / -Off 参数'
+
+  # 8. BuildLauncher.ps1 支持 -Version 注入自定义版本号（含预发布后缀）
+  $customExePath = Join-Path $tempRoot 'PowerSavingPlan-CustomVer.exe'
+  & (Join-Path $projectRoot 'build\BuildLauncher.ps1') -OutputPath $customExePath -Version '2.3.4-beta.1' | Out-Null
+  Assert-True (Test-Path -LiteralPath $customExePath) '带 -Version 编译生成自定义版本启动器'
+  $customVerInfo = (Get-Item -LiteralPath $customExePath).VersionInfo
+  Assert-Equal $customVerInfo.FileVersion '2.3.4.0' '自定义版本 FileVersion 应为 4 段数字'
+  Assert-Equal $customVerInfo.ProductVersion '2.3.4-beta.1' '自定义版本 ProductVersion 应保留完整版本字符串'
 }
 finally {
   Remove-Item Env:LAUNCHER_TEST_OUTPUT -ErrorAction SilentlyContinue

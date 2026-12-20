@@ -204,6 +204,17 @@ function New-SensorReading {
   }
 }
 
+$script:BatteryFullCapacityCacheItems = $null
+$script:BatteryFullCapacityCacheAtUtc = [DateTime]::MinValue
+$script:BatteryFullCapacityCacheKey = ''
+$script:BatteryFullCapacityCacheTtlSeconds = 300.0
+
+function Reset-BatteryFullCapacityCache {
+  $script:BatteryFullCapacityCacheItems = $null
+  $script:BatteryFullCapacityCacheAtUtc = [DateTime]::MinValue
+  $script:BatteryFullCapacityCacheKey = ''
+}
+
 function Get-CpuLoadReading {
   $result = [pscustomobject]@{
     Known = $false
@@ -214,7 +225,7 @@ function Get-CpuLoadReading {
   $errors = New-Object 'System.Collections.Generic.List[string]'
 
   try {
-    $perfItems = @(Get-CimInstance -ClassName 'Win32_PerfFormattedData_PerfOS_Processor' -ErrorAction Stop)
+    $perfItems = @(Get-CimInstance -ClassName 'Win32_PerfFormattedData_PerfOS_Processor' -Filter "Name = '_Total'" -ErrorAction Stop)
     $total = $perfItems | Where-Object { [string]$_.Name -eq '_Total' } | Select-Object -First 1
     $value = Get-SensorNumericProperty -Object $total -Name 'PercentProcessorTime'
     if ($null -ne $value) {
@@ -240,7 +251,9 @@ function Get-CpuLoadReading {
       if ($null -ne $load) { $loads.Add([math]::Max(0.0, [math]::Min(100.0, $load))) }
     }
     if ($loads.Count -gt 0) {
-      $average = ($loads | Measure-Object -Average).Average
+      $sum = 0.0
+      foreach ($l in $loads) { $sum += $l }
+      $average = $sum / $loads.Count
       return [pscustomobject]@{
         Known = $true
         Value = [math]::Round($average, 1)
@@ -271,28 +284,7 @@ function Get-BatteryReading {
     $statusError = $_.Exception.Message
   }
 
-  $infoOk = $false
-  $infoError = ''
-  $infoItems = @()
-  try {
-    $infoItems = @(Get-CimInstance -ClassName 'Win32_Battery' -ErrorAction Stop)
-    $infoOk = $true
-  }
-  catch {
-    $infoError = $_.Exception.Message
-  }
-
   $cpu = Get-CpuLoadReading
-  $fullItems = @()
-  if ($statusOk -and $statusItems.Count -gt 0) {
-    try {
-      $fullItems = @(Get-CimInstance -Namespace 'root/wmi' -ClassName 'BatteryFullChargedCapacity' -ErrorAction Stop)
-    }
-    catch {
-      $fullItems = @()
-    }
-  }
-
   $missing = New-Object 'System.Collections.Generic.List[string]'
   if (-not $statusOk) {
     $missing.Add('DischargeWatts')
@@ -303,6 +295,16 @@ function Get-BatteryReading {
   }
 
   if ($statusItems.Count -eq 0) {
+    $infoOk = $false
+    $infoError = ''
+    $infoItems = @()
+    try {
+      $infoItems = @(Get-CimInstance -ClassName 'Win32_Battery' -ErrorAction Stop)
+      $infoOk = $true
+    }
+    catch {
+      $infoError = $_.Exception.Message
+    }
     if ($infoOk -and $infoItems.Count -eq 0) {
       return New-SensorReading -CpuLoad $cpu.Value -CpuLoadKnown ([bool]$cpu.Known) -BatteryCount 0 -DataQuality 'NoBattery' -DataQualityDetail '未检测到电池' -TimestampUtc $nowUtc
     }
@@ -312,6 +314,37 @@ function Get-BatteryReading {
     if (-not $cpu.Known) { $missing.Add('CpuLoad') }
     $detail = if ($infoOk) { '电池状态接口未返回数据，但 Win32_Battery 检测到电池' } else { '无法确认电池状态：' + $infoError }
     return New-SensorReading -CpuLoad $cpu.Value -CpuLoadKnown ([bool]$cpu.Known) -BatteryCount ([int]$infoItems.Count) -MissingFields $missing.ToArray() -DataQuality 'Unavailable' -DataQualityDetail $detail -TimestampUtc $nowUtc
+  }
+
+  $instanceNames = New-Object 'System.Collections.Generic.List[string]'
+  foreach ($battery in $statusItems) {
+    $nameVal = [string](Get-SensorReadingPropertyValue -Object $battery -Name 'InstanceName')
+    $instanceNames.Add($nameVal.Trim().ToLowerInvariant())
+  }
+  $instanceNames.Sort()
+  $instanceKey = ($instanceNames -join '|')
+
+  $fullItems = @()
+  $cacheAge = ($nowUtc - $script:BatteryFullCapacityCacheAtUtc).TotalSeconds
+  $cacheValid = ($null -ne $script:BatteryFullCapacityCacheItems) -and
+    ($script:BatteryFullCapacityCacheKey -eq $instanceKey) -and
+    ($cacheAge -ge -5.0) -and
+    ($cacheAge -lt $script:BatteryFullCapacityCacheTtlSeconds)
+  if ($cacheValid) {
+    $fullItems = @($script:BatteryFullCapacityCacheItems)
+  }
+  else {
+    try {
+      $fullItems = @(Get-CimInstance -Namespace 'root/wmi' -ClassName 'BatteryFullChargedCapacity' -ErrorAction Stop)
+      if ($fullItems.Count -gt 0) {
+        $script:BatteryFullCapacityCacheItems = $fullItems
+        $script:BatteryFullCapacityCacheAtUtc = $nowUtc
+        $script:BatteryFullCapacityCacheKey = $instanceKey
+      }
+    }
+    catch {
+      $fullItems = @()
+    }
   }
 
   $dischargeSum = 0.0
@@ -400,15 +433,28 @@ function Get-BatteryReading {
     $chargeValue = [math]::Round([math]::Max(0.0, [math]::Min(100.0, $percent)), 1)
     $chargeKnown = $true
   }
-  elseif ($infoOk) {
-    $estimates = New-Object 'System.Collections.Generic.List[double]'
-    foreach ($info in $infoItems) {
-      $estimated = Get-SensorNumericProperty -Object $info -Name 'EstimatedChargeRemaining'
-      if ($null -ne $estimated -and $estimated -ge 0 -and $estimated -le 100) { $estimates.Add($estimated) }
+  else {
+    $infoOk = $false
+    $infoItems = @()
+    try {
+      $infoItems = @(Get-CimInstance -ClassName 'Win32_Battery' -ErrorAction Stop)
+      $infoOk = $true
     }
-    if ($estimates.Count -gt 0) {
-      $chargeValue = [math]::Round((($estimates | Measure-Object -Average).Average), 1)
-      $chargeKnown = $true
+    catch {
+      $infoItems = @()
+    }
+    if ($infoOk) {
+      $estimates = New-Object 'System.Collections.Generic.List[double]'
+      foreach ($info in $infoItems) {
+        $estimated = Get-SensorNumericProperty -Object $info -Name 'EstimatedChargeRemaining'
+        if ($null -ne $estimated -and $estimated -ge 0 -and $estimated -le 100) { $estimates.Add($estimated) }
+      }
+      if ($estimates.Count -gt 0) {
+        $sumEst = 0.0
+        foreach ($est in $estimates) { $sumEst += $est }
+        $chargeValue = [math]::Round(($sumEst / $estimates.Count), 1)
+        $chargeKnown = $true
+      }
     }
   }
 
@@ -556,9 +602,8 @@ function Get-SensorCsvNumber {
   }
 }
 
-function Write-SensorSampleCsv {
+function Format-SensorSampleCsvRow {
   param(
-    [Parameter(Mandatory = $true)][string]$LogDir,
     [Parameter(Mandatory = $true)][object]$Reading,
     [AllowNull()][object]$AverageWatts = $null,
     [int]$RecentSamples = 0,
@@ -566,7 +611,48 @@ function Write-SensorSampleCsv {
     [double]$CapWatts = 18.0,
     [int]$CurrentMax = 0
   )
+  $inv = [System.Globalization.CultureInfo]::InvariantCulture
+  $timestamp = Get-SensorReadingPropertyValue -Object $Reading -Name 'TimestampUtc'
+  $timestampText = if ($timestamp -is [DateTime]) { ([DateTime]$timestamp).ToUniversalTime().ToString('o') } elseif ($null -ne $timestamp) { [string]$timestamp } else { [DateTime]::UtcNow.ToString('o') }
+  $quality = Get-SensorReadingDataQuality -Reading $Reading
+  $powerKnown = Test-SensorReadingKnown -Reading $Reading -Name 'PowerOnline'
+  $powerValue = if ($powerKnown) { [string]([bool](Get-SensorReadingPropertyValue -Object $Reading -Name 'PowerOnline')) } else { '' }
+  $batteryCountValue = Get-SensorReadingPropertyValue -Object $Reading -Name 'BatteryCount'
+  $batteryCount = if ($null -eq $batteryCountValue) { 0 } else { [int]$batteryCountValue }
+  $missingProp = $Reading.PSObject.Properties['MissingFields']
+  $missingText = if ($null -ne $missingProp -and $null -ne $missingProp.Value) { (@($missingProp.Value) -join ';') } else { '' }
+  $averageText = if ($null -ne $AverageWatts) {
+    try { ([double]$AverageWatts).ToString('0.###', $inv) } catch { '' }
+  } else { '' }
+
+  $fields = @(
+    (ConvertTo-SensorCsvField $timestampText),
+    (ConvertTo-SensorCsvField $quality),
+    (ConvertTo-SensorCsvField (Get-SensorQualityText -Quality $quality)),
+    (ConvertTo-SensorCsvField $powerValue),
+    (ConvertTo-SensorCsvField ([string]$powerKnown)),
+    (ConvertTo-SensorCsvField $batteryCount),
+    (ConvertTo-SensorCsvField (Get-SensorCsvNumber -Reading $Reading -Name 'DischargeWatts')),
+    (ConvertTo-SensorCsvField (Get-SensorCsvNumber -Reading $Reading -Name 'RemainingWh')),
+    (ConvertTo-SensorCsvField (Get-SensorCsvNumber -Reading $Reading -Name 'ChargePercent')),
+    (ConvertTo-SensorCsvField (Get-SensorCsvNumber -Reading $Reading -Name 'CpuLoad')),
+    (ConvertTo-SensorCsvField $averageText),
+    (ConvertTo-SensorCsvField $RecentSamples),
+    (ConvertTo-SensorCsvField $TargetWatts.ToString('0.##', $inv)),
+    (ConvertTo-SensorCsvField $CapWatts.ToString('0.##', $inv)),
+    (ConvertTo-SensorCsvField $CurrentMax),
+    (ConvertTo-SensorCsvField $missingText)
+  )
+  return ($fields -join ',') + "`r`n"
+}
+
+function Write-SensorSampleCsvLines {
+  param(
+    [Parameter(Mandatory = $true)][string]$LogDir,
+    [Parameter(Mandatory = $true)][string[]]$Rows
+  )
   try {
+    if ($null -eq $Rows -or $Rows.Count -eq 0) { return $true }
     if (-not [System.IO.Directory]::Exists($LogDir)) {
       [void][System.IO.Directory]::CreateDirectory($LogDir)
     }
@@ -580,43 +666,11 @@ function Write-SensorSampleCsv {
     }
     catch { }
 
-    $inv = [System.Globalization.CultureInfo]::InvariantCulture
-    $timestamp = Get-SensorReadingPropertyValue -Object $Reading -Name 'TimestampUtc'
-    $timestampText = if ($timestamp -is [DateTime]) { ([DateTime]$timestamp).ToUniversalTime().ToString('o') } elseif ($null -ne $timestamp) { [string]$timestamp } else { [DateTime]::UtcNow.ToString('o') }
-    $quality = Get-SensorReadingDataQuality -Reading $Reading
-    $powerKnown = Test-SensorReadingKnown -Reading $Reading -Name 'PowerOnline'
-    $powerValue = if ($powerKnown) { [string]([bool](Get-SensorReadingPropertyValue -Object $Reading -Name 'PowerOnline')) } else { '' }
-    $batteryCountValue = Get-SensorReadingPropertyValue -Object $Reading -Name 'BatteryCount'
-    $batteryCount = if ($null -eq $batteryCountValue) { 0 } else { [int]$batteryCountValue }
-    $missingProp = $Reading.PSObject.Properties['MissingFields']
-    $missingText = if ($null -ne $missingProp -and $null -ne $missingProp.Value) { (@($missingProp.Value) -join ';') } else { '' }
-    $averageText = if ($null -ne $AverageWatts) {
-      try { ([double]$AverageWatts).ToString('0.###', $inv) } catch { '' }
-    } else { '' }
-
-    $fields = @(
-      (ConvertTo-SensorCsvField $timestampText),
-      (ConvertTo-SensorCsvField $quality),
-      (ConvertTo-SensorCsvField (Get-SensorQualityText -Quality $quality)),
-      (ConvertTo-SensorCsvField $powerValue),
-      (ConvertTo-SensorCsvField ([string]$powerKnown)),
-      (ConvertTo-SensorCsvField $batteryCount),
-      (ConvertTo-SensorCsvField (Get-SensorCsvNumber -Reading $Reading -Name 'DischargeWatts')),
-      (ConvertTo-SensorCsvField (Get-SensorCsvNumber -Reading $Reading -Name 'RemainingWh')),
-      (ConvertTo-SensorCsvField (Get-SensorCsvNumber -Reading $Reading -Name 'ChargePercent')),
-      (ConvertTo-SensorCsvField (Get-SensorCsvNumber -Reading $Reading -Name 'CpuLoad')),
-      (ConvertTo-SensorCsvField $averageText),
-      (ConvertTo-SensorCsvField $RecentSamples),
-      (ConvertTo-SensorCsvField $TargetWatts.ToString('0.##', $inv)),
-      (ConvertTo-SensorCsvField $CapWatts.ToString('0.##', $inv)),
-      (ConvertTo-SensorCsvField $CurrentMax),
-      (ConvertTo-SensorCsvField $missingText)
-    )
-    $row = ($fields -join ',') + "`r`n"
     $header = 'TimestampUtc,DataQuality,DataQualityText,PowerOnline,PowerOnlineKnown,BatteryCount,DischargeWatts,RemainingWh,ChargePercent,CpuLoad,AverageWatts,RecentSamples,TargetWatts,CapWatts,CurrentMax,MissingFields' + "`r`n"
-    $writeText = $row
+    $body = -join $Rows
+    $writeText = $body
     if (-not [System.IO.File]::Exists($path) -or ([System.IO.FileInfo]::new($path).Length -eq 0)) {
-      $writeText = $header + $row
+      $writeText = $header + $body
     }
     $encoding = New-Object System.Text.UTF8Encoding($true)
     for ($attempt = 0; $attempt -lt 3; $attempt++) {
@@ -629,6 +683,25 @@ function Write-SensorSampleCsv {
       }
     }
     return $false
+  }
+  catch {
+    return $false
+  }
+}
+
+function Write-SensorSampleCsv {
+  param(
+    [Parameter(Mandatory = $true)][string]$LogDir,
+    [Parameter(Mandatory = $true)][object]$Reading,
+    [AllowNull()][object]$AverageWatts = $null,
+    [int]$RecentSamples = 0,
+    [double]$TargetWatts = 0.0,
+    [double]$CapWatts = 18.0,
+    [int]$CurrentMax = 0
+  )
+  try {
+    $row = Format-SensorSampleCsvRow -Reading $Reading -AverageWatts $AverageWatts -RecentSamples $RecentSamples -TargetWatts $TargetWatts -CapWatts $CapWatts -CurrentMax $CurrentMax
+    return (Write-SensorSampleCsvLines -LogDir $LogDir -Rows @($row))
   }
   catch {
     return $false

@@ -106,6 +106,10 @@ function Write-TrayHostLog {
     if (-not [string]::IsNullOrWhiteSpace($logDirectory) -and -not [System.IO.Directory]::Exists($logDirectory)) {
       [void][System.IO.Directory]::CreateDirectory($logDirectory)
     }
+    if ([System.IO.File]::Exists($LogPath) -and ([System.IO.FileInfo]::new($LogPath).Length -gt 2MB)) {
+      $oldLogPath = Join-Path $logDirectory 'power-saving.old.log'
+      try { Move-Item -LiteralPath $LogPath -Destination $oldLogPath -Force -ErrorAction Stop } catch { }
+    }
     $line = '{0}  [托盘] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
     [System.IO.File]::AppendAllText($LogPath, $line + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
   }
@@ -1593,13 +1597,20 @@ if ($TrayHost) {
     Write-TrayHostLog ('托盘宿主退出：' + $Reason + ' PID=' + $PID)
     try { if ($null -ne $script:HostTimer) { $script:HostTimer.Stop() } } catch { }
     try { if ($null -ne $script:ConfigStatusTimer) { $script:ConfigStatusTimer.Stop() } } catch { }
+    try { Unregister-DisplayHandlers } catch { }
     try { if ($null -ne $script:HostTray) { $script:HostTray.Visible = $false } } catch { }
     try { if ($null -ne $script:HostTray) { $script:HostTray.Dispose() } } catch { }
     $script:HostTray = $null
     try { if ($null -ne $script:HostTrayMenu) { $script:HostTrayMenu.Dispose() } } catch { }
     $script:HostTrayMenu = $null
+    try { if ($null -ne $script:TrayMenuFont) { $script:TrayMenuFont.Dispose() } } catch { }
+    $script:TrayMenuFont = $null
     try { Remove-Item -LiteralPath $ReadyPath, $SignalPath -Force -ErrorAction SilentlyContinue } catch { }
     try { if ($null -ne $window) { $window.Hide() } } catch { }
+    if ($null -ne $trayLock) {
+      try { Exit-NamedMutex $trayLock } catch { }
+      $trayLock = $null
+    }
     try { [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown() } catch { }
   }
   function Stop-TrayProcessNow {
@@ -1781,6 +1792,7 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
   }
   $script:HostTray.Text = 'PowerSavingPlan｜点击调整功耗'
   $trayMenuFont = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+  $script:TrayMenuFont = $trayMenuFont
   $script:HostTrayMenu = New-Object System.Windows.Forms.ContextMenuStrip
   $script:HostTrayMenu.Renderer = $script:TrayMenuRenderer
   $script:HostTrayMenu.Font = $trayMenuFont
@@ -1867,10 +1879,12 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
   if (-not $TrayStartupProbe) {
     $script:HostTray.Visible = $true
   }
+  $script:TrayHostProcessStartUtc = $null
+  try { $script:TrayHostProcessStartUtc = (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime() } catch { }
   $script:LastTrayHeartbeatUtc = [DateTime]::UtcNow
   try {
     Ensure-PowerSavingPlanParentDirectory -FilePath $ReadyPath
-    [void](Write-TrayHostReadyRecord -Path $ReadyPath -HeartbeatUtc $script:LastTrayHeartbeatUtc)
+    [void](Write-TrayHostReadyRecord -Path $ReadyPath -HeartbeatUtc $script:LastTrayHeartbeatUtc -ProcessStartUtc $script:TrayHostProcessStartUtc)
     Write-TrayHostLog ('托盘宿主已就绪 PID=' + $PID)
   }
   catch { }
@@ -1878,13 +1892,13 @@ public class PspTrayRenderer : ToolStripProfessionalRenderer
   $script:StateMissingSince = $null
   $script:NotificationDrainSeconds = 3
   $script:HostTimer = New-Object System.Windows.Threading.DispatcherTimer
-  $script:HostTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+  $script:HostTimer.Interval = [TimeSpan]::FromMilliseconds(500)
   $script:HostTimer.Add_Tick({
-    # 每 2 秒刷新 ready 心跳，供 worker 和 -ShowRequest 判断托盘宿主是否仍健康。
+    # 每 3 秒刷新 ready 心跳，供 worker 和 -ShowRequest 判断托盘宿主是否仍健康。
     $heartbeatNowUtc = [DateTime]::UtcNow
-    if (($heartbeatNowUtc - $script:LastTrayHeartbeatUtc).TotalSeconds -ge 2) {
+    if (($heartbeatNowUtc - $script:LastTrayHeartbeatUtc).TotalSeconds -ge 3) {
       $script:LastTrayHeartbeatUtc = $heartbeatNowUtc
-      try { [void](Write-TrayHostReadyRecord -Path $ReadyPath -HeartbeatUtc $heartbeatNowUtc) } catch { }
+      try { [void](Write-TrayHostReadyRecord -Path $ReadyPath -HeartbeatUtc $heartbeatNowUtc -ProcessStartUtc $script:TrayHostProcessStartUtc) } catch { }
     }
 
     $stateExists = Test-Path -LiteralPath $StatePath

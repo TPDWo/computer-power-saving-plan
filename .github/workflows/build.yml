@@ -2,19 +2,37 @@ name: build
 
 on:
   push:
+    branches: ['main', 'release/**']
     tags: ['v*']
+  pull_request:
+    branches: ['main', 'release/**']
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to build (e.g. 1.0.1)'
+        description: 'Version to build (e.g. 1.0.2)'
         required: true
-        default: '1.0.1'
+        default: '1.0.2'
 
 permissions:
   contents: read
 
 jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run automated tests
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\RunAllTests.ps1
+
+      - name: Validate UI script
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File PowerControlUi.ps1 -ValidateOnly
+
   build:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,13 +42,17 @@ jobs:
       - name: Resolve version
         id: ver
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
-            $v = '${{ inputs.version }}'
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $v = $env:INPUT_VERSION
           } else {
-            $v = '${{ github.ref_name }}'.TrimStart('v')
+            $v = $env:REF_NAME.TrimStart('v')
           }
-          if ($v -notmatch '^\d+\.\d+\.\d+') { throw "invalid version: $v" }
+          if ($v -notmatch '^\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?$') { throw "invalid version: $v" }
           "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Install Inno Setup
@@ -44,25 +66,21 @@ jobs:
           if (-not $iscc) { throw 'ISCC.exe not found' }
           "ISCC=$iscc" >> $env:GITHUB_ENV
 
-      - name: Run automated tests
-        shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\RunAllTests.ps1
-
-      - name: Validate UI script
-        shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File PowerControlUi.ps1 -ValidateOnly
-
       - name: Build installer and portable package
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File build\BuildPackage.ps1 -Version ${{ steps.ver.outputs.version }} -IsccPath "$env:ISCC"
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.version }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build\BuildPackage.ps1 -Version $env:BUILD_VERSION -IsccPath "$env:ISCC"
 
       - name: Collect artifacts
         shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
           Copy-Item build\dist\installer\PowerSavingPlan-Setup-*.exe out\
           Copy-Item build\dist\portable\PowerSavingPlan-Portable-*.zip out\
-          Copy-Item build\dist\SHA256SUMS.txt out\PowerSavingPlan-${{ steps.ver.outputs.version }}-SHA256SUMS.txt
+          Copy-Item build\dist\SHA256SUMS.txt "out\PowerSavingPlan-$($env:BUILD_VERSION)-SHA256SUMS.txt"
           Get-ChildItem out | Format-Table Name,Length
 
       - uses: actions/upload-artifact@v4

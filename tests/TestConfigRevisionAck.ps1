@@ -394,6 +394,37 @@ try {
     HeartbeatUtc = $now.ToString('o')
   }
   Assert-True (-not (Test-PowerSettingsWorkerAlive -State $deadPidState -NowUtc $now)) '不存在的进程应判定为不存活'
+
+  # 6. 跨权限（UAC）读取提权 worker 的 StartTime 报 Access Denied 时，凭完整身份+新鲜心跳仍判定存活
+  $uacMockProc = [pscustomobject]@{ ProcessName = 'powershell' }
+  $uacMockProc | Add-Member -MemberType ScriptMethod -Name get_StartTime -Value { throw (New-Object System.ComponentModel.Win32Exception(5, '拒绝访问')) }
+  $hadGetProcessMock = Test-Path Function:\Get-Process
+  function Get-Process {
+    param([int]$Id, [string]$ErrorAction = 'Continue')
+    if ($Id -eq 99991) { return $uacMockProc }
+    return (Microsoft.PowerShell.Management\Get-Process -Id $Id -ErrorAction SilentlyContinue)
+  }
+  try {
+    $uacFreshState = [pscustomobject]@{
+      WorkerPid = 99991
+      WorkerInstanceId = 'uac-elevated-worker'
+      WorkerStartTimeUtc = $now.AddMinutes(-5).ToString('o')
+      HeartbeatUtc = $now.AddSeconds(-2).ToString('o')
+    }
+    Assert-True (Test-PowerSettingsWorkerAlive -State $uacFreshState -NowUtc $now) '跨权限 StartTime 拒绝访问且心跳新鲜时应判定为存活'
+    $uacStaleState = [pscustomobject]@{
+      WorkerPid = 99991
+      WorkerInstanceId = 'uac-elevated-worker'
+      WorkerStartTimeUtc = $now.AddMinutes(-5).ToString('o')
+      HeartbeatUtc = $now.AddSeconds(-35).ToString('o')
+    }
+    Assert-True (-not (Test-PowerSettingsWorkerAlive -State $uacStaleState -NowUtc $now)) '跨权限 StartTime 拒绝访问且心跳过期时应判定为不存活'
+  }
+  finally {
+    if (-not $hadGetProcessMock) {
+      Remove-Item -Path Function:\Get-Process -Force -ErrorAction SilentlyContinue
+    }
+  }
 }
 finally {
   Set-Location -LiteralPath $originalLocation
